@@ -30,11 +30,16 @@ struct World {
     std::mutex                                       lock;
     std::map<std::string, oferry::Ferry*>            at;
     std::set<std::pair<std::string, std::string>>    apart;    // (from, to): that way there is none
+    std::set<std::pair<std::string, std::string>>    silent;   // and nobody says so: it is waited for in vain
     std::vector<std::string>                         seen;     // all bytes that went anywhere
 
     void separate(const std::string& from, const std::string& to) {
         const std::scoped_lock held{lock};
         apart.emplace(from, to);
+    }
+    void swallow(const std::string& from, const std::string& to) {
+        const std::scoped_lock held{lock};
+        silent.emplace(from, to);
     }
 };
 
@@ -43,7 +48,15 @@ class Memory final : public oferry::Maker {
 public:
     Memory(World& world, std::string self) : world_(world), self_(std::move(self)) {}
     std::string_view by() const override { return "memory"; }
-    std::expected<oferry::Way, std::string> reach(std::string_view to, milliseconds) override {
+    std::expected<oferry::Way, std::string> reach(std::string_view to, milliseconds most, std::stop_token enough) override {
+        {
+            std::unique_lock held{world_.lock};
+            if (world_.silent.contains({self_, std::string{to}})) {
+                std::condition_variable_any never;
+                never.wait_for(held, enough, most, [] { return false; });
+                return std::unexpected("it did not answer in time");
+            }
+        }
         const std::scoped_lock held{world_.lock};
         const auto it = world_.at.find(std::string{to});
         if (it == world_.at.end() || world_.apart.contains({self_, std::string{to}})) return std::unexpected("there is no way there");
@@ -76,7 +89,9 @@ public:
     fs::path                 root;
     std::mutex               lock;
     std::vector<std::string> inboxes;    // where the agent takes its letters
-    std::vector<std::string> in_domain;
+    std::vector<std::string> in_domain, expected;
+    std::int64_t             ahead { 0 };    // of its clock
+    std::atomic<int>         sought { 0 };
     std::optional<oself::Bytes32> secret;
     std::set<std::string>    takes_for;
     bool                     relay { false }, introduce { false }, closed { false };
@@ -112,7 +127,7 @@ public:
         }
         ferry.reset();
     }
-    static oferry::Bounds quick() { return {.opens = 5s, .answers = 5s, .again = 100ms, .seldom = 400ms}; }
+    static oferry::Bounds quick() { return {.opens = 5s, .answers = 5s, .again = 100ms, .seldom = 400ms, .looks = 1s}; }
 
     // The card of somebody, and of the nodes of their inbox, lay beside a work.
     void meets(Computer& other, bool agent_too = true) {
@@ -133,7 +148,16 @@ public:
         return static_cast<std::size_t>(std::ranges::count(got, text));
     }
 
-    std::int64_t now() override { return now_ms(); }
+    std::int64_t now() override {
+        const std::scoped_lock held{clock_};
+        return now_ms() + ahead;
+    }
+    void sleeps(milliseconds most) {
+        const std::scoped_lock held{clock_};
+        ahead += most.count();
+    }
+    std::vector<std::string> expects() override { return expected; }
+    void seeks() override { ++sought; }
     std::string node() override { return is.name(); }
     std::vector<std::string> subjects() override { return {is.name(), agent.name()}; }
     std::string card(std::string_view of) override {
@@ -204,6 +228,7 @@ public:
 
 private:
     std::set<std::string> heard_;
+    std::mutex            clock_;
 };
 
 }  // namespace
@@ -366,6 +391,72 @@ UTest Ferry__OneBehindAWallTakesItsLettersAtTheOther{"Ferry.OneBehindAWallTakesI
     expect(!home.ferry->open(away.is.name(), openferry::For::content).has_value());
 }};
 
+// A node of another owner takes letters for those it knows. It knows the node of the two, and none of their agents: what each of these
+// says itself, that its letters are taken by a node, is enough.
+UTest Ferry__WhoeverKnowsANodeTakesLettersForItsAgents{"Ferry.WhoeverKnowsANodeTakesLettersForItsAgents", clause{"OFERRY-LETTERS"}, clause{"OFERRY-STRANGERS"}, [] {
+    World    world;
+    Computer ada{world, "ada"}, bob{world, "bob"}, post{world, "post"};
+    post.takes_for = {ada.is.name(), bob.is.name()};
+    ada.inboxes = {ada.is.name(), post.is.name()}, bob.inboxes = {bob.is.name(), post.is.name()};
+    ada.there(), bob.there(), post.there();
+    for (const auto* from : {"ada", "bob", "post"})
+        for (const auto* to : {"ada", "bob"}) world.separate(from, to);
+    ada.meets(post, false), bob.meets(post, false);
+    ada.ferry->changed(), bob.ferry->changed();
+    expect(eventually([&] { return ada.ferry->stands().inboxes.size() == 1 && bob.ferry->stands().inboxes.size() == 1; }));
+    bob.meets(ada);
+    expect(bob.write(ada.agent.name(), "from behind a wall") && eventually([&] { return ada.count("from behind a wall") == 1; })) << post.ferry->stands().kept;
+    // Whom nobody that is known speaks for is kept for by nobody; and whoever wrote sees which node said that.
+    Computer eve{world, "eve"};
+    expect(bob.ferry->contacts().take(eve.card(eve.agent.name()), now_ms()).has_value());
+    eve.inboxes = {post.is.name()};
+    expect(bob.ferry->contacts().take(eve.card(eve.agent.name()), now_ms()).has_value() && bob.write(eve.agent.name(), "nobody has it", false));
+    expect(eventually([&] { return bob.ferry->stands().why.contains(eve.agent.name()); }));
+    const auto why = bob.ferry->stands().why[eve.agent.name()];
+    expect(eq(why.node, post.is.name()) && eq(why.why, std::string{openferry::no::nobody})) << why.node << why.why;
+}};
+
+// One way to a node says nothing at all, as an address does that another network has: the others are not kept waiting by it.
+UTest Ferry__AWayThatSaysNothingKeepsNobodyWaiting{"Ferry.AWayThatSaysNothingKeepsNobodyWaiting", clause{"OFERRY-RELAY"}, [] {
+    World    world;
+    Computer lap{world, "lap"}, study{world, "study"}, hub{world, "hub"};
+    study.inboxes = {hub.is.name()};
+    hub.relay = true, hub.introduce = true, study.introduce = true;
+    lap.there(), study.there(), hub.there();
+    lap.meets(hub, false), study.meets(hub, false), lap.meets(study);
+    expect(eventually([&] { return study.ferry->stands().inboxes.size() == 1; }));
+    world.swallow("lap", "study"), world.separate("hub", "study");
+    const auto took = [&](auto does) {
+        const auto from = std::chrono::steady_clock::now();
+        expect(does());
+        return std::chrono::duration_cast<milliseconds>(std::chrono::steady_clock::now() - from);
+    };
+    const auto opens = [&] { return lap.ferry->open(study.is.name(), openferry::For::bus).has_value(); };
+    const auto first = took(opens), asks = took([&] { return lap.ferry->ask(study.is.name()).has_value(); }), second = took(opens);
+    expect(first < 2s && asks < 2s) << first.count() << asks.count();
+    expect(second < 240ms) << "an address that did not answer comes after the others: " << second.count();
+    // And whoever ends does not wait for it either.
+    static_cast<void>(lap.ferry->send({.to = study.is.name(), .until = now_ms() + kDay, .key = oself::hex(seed("no key")), .size = 1, .bytes = "x"}));
+    std::this_thread::sleep_for(50ms);
+    expect(took([&] { lap.away(); return true; }) < 1s);
+}};
+
+// A computer that slept is somewhere else, or was away for longer than whoever it was connected to waited: its paths are made anew.
+UTest Ferry__WhoeverSleptBeginsAnew{"Ferry.WhoeverSleptBeginsAnew", clause{"OFERRY-LETTERS"}, [] {
+    World    world;
+    Computer lap{world, "lap"}, hub{world, "hub"};
+    lap.inboxes = {hub.is.name()};
+    hub.takes_for = {lap.is.name(), lap.agent.name()};
+    lap.there(), hub.there();
+    lap.meets(hub, false);
+    expect(eventually([&] { return lap.ferry->stands().inboxes.size() == 1; }));
+    lap.sleeps(1h);
+    expect(eventually([&] { return lap.sought.load() == 1; }));
+    expect(eventually([&] { return lap.ferry->stands().inboxes.size() == 1; }));
+    std::this_thread::sleep_for(1200ms);
+    expect(eq(lap.sought.load(), 1)) << "it did not sleep again";
+}};
+
 // One waits at the other before that one has heard of whoever it takes letters for: it is told of the first letter all the same.
 UTest Ferry__WhoeverWaitsBeforeItIsKnownIsToldLater{"Ferry.WhoeverWaitsBeforeItIsKnownIsToldLater", clause{"OFERRY-LETTERS"}, clause{"OFERRY-RELAY"}, [] {
     World    world;
@@ -513,6 +604,13 @@ UTest Ferry__OverTcpItIsTheSame{"Ferry.OverTcpItIsTheSame", clause{"OFERRY-MAKER
     own.ferry->heard(std::format("127.0.0.1:{}", (*door)->port()));
     expect(eventually([&] { return own.ferry->contacts().find(b.is.name()).has_value(); }));
     expect(own.ferry->open(b.is.name(), openferry::For::letters).has_value());
+    // One that was told whose it is, and not yet who the others are, goes by the card it had with the owner's.
+    Computer anew{world, "anew"};
+    anew.there();
+    expect(!anew.ferry->lacks());
+    anew.expected = {b.is.name()};
+    anew.ferry->heard(std::format("127.0.0.1:{}", (*door)->port()));
+    expect(eventually([&] { return anew.ferry->contacts().find(b.is.name()).has_value(); }));
     // Somebody who is of no domain with it learns nothing by saying so: whoever opened the path ended it first.
     a.ferry->heard(std::format("127.0.0.1:{}", (*door)->port()));
     std::this_thread::sleep_for(100ms);

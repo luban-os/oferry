@@ -41,8 +41,8 @@ public:
         for (const auto& one : known) all.push_back({one.name, one.silent, one.keeps});
         return oferry::forgets(all, most);
     }
-    std::string says(std::span<const unsigned char, 32> secret, std::uint16_t port, std::span<const unsigned char, 8> random) override { return oferry::says(bytes(secret), port, random); }
-    std::optional<std::uint16_t> hears(std::span<const unsigned char, 32> secret, std::string_view datagram) override { return oferry::hears(bytes(secret), datagram); }
+    std::string says(std::span<const unsigned char, 32> secret, openferry::LinkSaid what, std::span<const unsigned char, 8> random) override { return oferry::says(bytes(secret), what, random); }
+    std::optional<openferry::LinkSaid> hears(std::span<const unsigned char, 32> secret, std::string_view datagram) override { return oferry::hears(bytes(secret), datagram); }
 
 private:
     static oself::Bytes32 bytes(std::span<const unsigned char, 32> of) {
@@ -288,24 +288,58 @@ UTest Contacts__AreBoundedAndForgotten{"Contacts.AreBoundedAndForgotten", clause
 UTest Link__OnlyItsDomainCanTellWhoItIs{"Link.OnlyItsDomainCanTellWhoItIs", clause{"OFERRY-LINK"}, [] {
     const auto ours = seed("domain"), theirs = seed("another");
     const std::array<unsigned char, 8> one {1, 2, 3, 4, 5, 6, 7, 8}, two {8, 7, 6, 5, 4, 3, 2, 1};
-    const auto a = oferry::says(ours, 7411, one), b = oferry::says(ours, 7411, two);
-    expect(eq(oferry::hears(ours, a), std::optional<std::uint16_t>{7411}) && !oferry::hears(theirs, a));
-    // But for the word and the port the two have nothing in common.
+    const auto a = oferry::says(ours, {7411, false}, one), b = oferry::says(ours, {7411, false}, two);
+    expect(eq(oferry::hears(ours, a), std::optional{openferry::LinkSaid{7411, false}}) && !oferry::hears(theirs, a));
+    // But for the word, the port and whether it asks the two have nothing in common.
     int same = 0;
     for (std::size_t i = 8; i < a.size(); ++i) same += a[i] == b[i];
     expect(same < 6) << same;
 
+    struct Node {
+        std::mutex               lock;
+        std::vector<std::string> heard;
+        oferry::Link::Finds      finds;
+        std::vector<std::string> all() { const std::scoped_lock held{lock}; return heard; }
+        oferry::Link             link(std::uint16_t listens, std::uint16_t port) {
+            return {listens, [this] { return finds; }, [this](std::string at) { const std::scoped_lock held{lock}; heard.push_back(std::move(at)); }, port};
+        }
+    };
+    const auto within = [](milliseconds most, auto holds) {
+        for (const auto until = std::chrono::steady_clock::now() + most; !holds() && std::chrono::steady_clock::now() < until;) std::this_thread::sleep_for(10ms);
+        return holds();
+    };
+    const auto port = static_cast<std::uint16_t>(20000 + std::random_device{}() % 20000);
+    Node       listens, speaks, stranger;
+    listens.finds.secret = speaks.finds.secret = ours, stranger.finds.secret = theirs;
+    auto one_link = listens.link(7411, port), two_link = speaks.link(7499, port), third = stranger.link(7498, port);
+    static_cast<void>(third.say());
+    if (!one_link.listening() || !two_link.say()) skip("this system lets no program send to all, or has no link");
+    expect(!two_link.say()) << "not twice in a minute";
+    if (!within(3s, [&] { return !listens.all().empty(); })) skip("what is sent to all does not come back to this computer");
+    expect(eq(listens.all().size(), 1uz) && listens.all().front().ends_with(":7499")) << listens.all().front();
+}};
+
+// Two whose person said that they are of one owner: the one that joins has no secret yet, and what it says nobody can tell.
+UTest Link__OneThatJoinsIsAnswered{"Link.OneThatJoinsIsAnswered", clause{"OFERRY-LINK"}, [] {
+    const auto               ours = seed("domain");
     std::mutex               lock;
     std::vector<std::string> heard;
-    const auto port = static_cast<std::uint16_t>(20000 + std::random_device{}() % 20000);
-    oferry::Link listens{7411, [&] { return std::optional{ours}; }, [&](std::string at) { const std::scoped_lock held{lock}; heard.push_back(std::move(at)); }, port};
-    oferry::Link speaks{7499, [&] { return std::optional{ours}; }, [](std::string) {}, port}, stranger{7498, [&] { return std::optional{theirs}; }, [](std::string) {}, port};
-    static_cast<void>(stranger.say());
-    if (!listens.listening() || !speaks.say()) skip("this system lets no program send to all, or has no link");
-    expect(!speaks.say()) << "not twice in a minute";
-    const auto until = std::chrono::steady_clock::now() + 3s;
-    const auto got   = [&] { const std::scoped_lock held{lock}; return heard; };
-    while (got().empty() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(10ms);
-    if (got().empty()) skip("what is sent to all does not come back to this computer");
-    expect(eq(got().size(), 1uz) && got().front().ends_with(":7499")) << got().front();
+    std::atomic<bool>        lacks { false };
+    const auto               port = static_cast<std::uint16_t>(20000 + std::random_device{}() % 20000);
+    // What is at the port hears itself and the other. Of its own it takes nothing for another's; so what it answers is counted as sent.
+    oferry::Link study{7411, [&] { return oferry::Link::Finds{.secret = ours, .joins = false, .lacks = lacks}; }, [&](std::string at) { const std::scoped_lock held{lock}; heard.push_back(std::move(at)); }, port};
+    oferry::Link lap{0, [] { return oferry::Link::Finds{.secret = {}, .joins = true, .lacks = false}; }, [](std::string) {}, port};
+    oferry::Link nobody{0, [] { return oferry::Link::Finds{}; }, [](std::string) {}, port};
+    if (!study.listening() || !lap.say(true)) skip("this system lets no program send to all, or has no link");
+    expect(!nobody.say(true)) << "whoever has nobody to find says nothing";
+    // Nobody is missing: it does not answer what it cannot tell, and may say of itself what it likes.
+    std::this_thread::sleep_for(500ms);
+    expect(study.say()) << "it had said nothing";
+    lacks = true;
+    std::this_thread::sleep_for(openferry::link_again + 200ms);
+    expect(lap.say(true));
+    std::this_thread::sleep_for(500ms);
+    expect(!study.say(true)) << "it answered just now";
+    const std::scoped_lock held{lock};
+    expect(heard.empty());
 }};

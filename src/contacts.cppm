@@ -33,8 +33,9 @@ std::vector<std::string> forgets(std::span<const Silence> known, std::size_t mos
 
 class Contacts {
 public:
-    // Kept beneath `root`; empty: by nobody. `given`: so many cards that others gave unasked, shared by who gave them.
-    Contacts(std::filesystem::path root, std::size_t most, std::size_t given);
+    // Kept beneath `root`; empty: by nobody. `given`: so many cards that others gave unasked, shared by who gave them. `silent`: whom
+    // nothing passed with for longer is forgotten.
+    Contacts(std::filesystem::path root, std::size_t most, std::size_t given, milliseconds silent = openferry::silent);
     ~Contacts();
 
     // A card. `by`: the neighbour that gave it unasked; empty: it was asked for, or its subject showed it.
@@ -64,6 +65,7 @@ private:
 
     std::filesystem::path                    root_;
     std::size_t                              most_;
+    milliseconds                             silent_;
     mutable std::mutex                       lock_;
     std::map<std::string, One, std::less<>> known_;
     oself::Shares                            given_;
@@ -154,7 +156,7 @@ std::vector<std::string> forgets(std::span<const Silence> known, std::size_t mos
     return out;
 }
 
-Contacts::Contacts(std::filesystem::path root, std::size_t most, std::size_t given) : root_(std::move(root)), most_(most), given_(given) {
+Contacts::Contacts(std::filesystem::path root, std::size_t most, std::size_t given, milliseconds silent) : root_(std::move(root)), most_(most), silent_(silent), given_(given) {
     if (root_.empty()) return;
     std::error_code ec;
     const auto of = file_text(root_ / kLived);
@@ -266,7 +268,7 @@ void Contacts::keep_only(const std::set<std::string, std::less<>>& names) {
 std::vector<std::string> Contacts::make_room() {
     std::vector<Silence> all;
     for (const auto& [name, one] : known_) all.push_back({name, lived_ - one.last, one.keeps});
-    auto gone = forgets(all, most_);
+    auto gone = forgets(all, most_, silent_);
     for (const auto& name : gone) forget(name);
     return gone;
 }

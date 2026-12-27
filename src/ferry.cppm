@@ -34,6 +34,12 @@ public:
     virtual std::string                     card(std::string_view subject) = 0;         // the newest; empty: it is none of this system
     virtual std::optional<oself::Statement> sign(std::string_view subject, oself::Statement what) = 0;
     virtual Domain                          domain() = 0;
+    // The nodes that came with the card of the one this node is said to be of, while the owner's word of them did not come yet: they
+    // are found on a link by that (openferry 10.4).
+    virtual std::vector<std::string>        expects() { return {}; }
+    // One of its own is not where it was: it is to be asked for on the link. And one was found there.
+    virtual void                            seeks() {}
+    virtual void                            found(std::string_view) {}
     virtual std::vector<std::string>        inbox() = 0;                                // the nodes that take letters for those here
     // Whether letters to somebody of another system are kept here, and whether one node is joined to another.
     virtual bool                            takes(std::string_view subject) = 0;
@@ -51,11 +57,13 @@ public:
 
 struct Bounds {
     std::size_t   contacts { openferry::contacts }, given { 100 };    // of the second: cards nobody asked for
+    milliseconds  silent { openferry::silent };                        // whom nothing passed with for so long is forgotten
     std::size_t   letters { openferry::letters };
     std::uint64_t room { openferry::room };
     std::size_t   paths { 256 };                                       // that others opened, at a time; a quarter of them by one
     milliseconds  opens { std::chrono::seconds{10} }, answers { std::chrono::seconds{30} };
     milliseconds  again { std::chrono::minutes{1} }, seldom { std::chrono::hours{1} };    // a letter nobody took: doubling to
+    milliseconds  looks { std::chrono::minutes{1} };                                      // between looks at what is over
 };
 
 class Ferry {
@@ -67,24 +75,33 @@ public:
     void                                    came(Way raw);
     // Where one of the domain says that it listens (`Link`).
     void                                    heard(std::string at);
+    // Whether a node of the domain was found nowhere yet; and those that were found on the link.
+    bool                                    lacks() const;
+    std::vector<std::string>                nearby() const;
 
     // The newest card of somebody, asked for where they can be; nothing: they are not known, and nobody asked knew them.
     std::optional<oself::Known>             ask(std::string_view name);
     // A letter goes its way until somebody took it or its time is over. False: there is no room for it.
     bool                                    send(const Letter& letter);
-    // A path to a node for one thing, direct or through one that both reach. Else why there is none, in a line.
+    // A path to a node for one thing, by whichever way there is to it first; its newest card is asked for beside that. Else why there is
+    // none, in a line.
     std::expected<Way, std::string>         open(std::string_view node, openferry::For what, Json more = Json::object());
     // What goes with a statement, by its digest, which is checked: `into` gets it piece by piece.
     std::expected<void, std::string>        fetch(std::string_view node, std::string_view digest, std::uint64_t most, const std::function<bool(std::string_view)>& into);
     // The cards of somebody and of the nodes of their inbox, as they are given to others.
     std::string                             cards_of(std::string_view name);
 
-    // Cards, inboxes, or where this node is have changed: what waits is tried at once.
+    // Cards, inboxes, subjects, or where this node is have changed: what waits is tried at once.
     void                                    changed();
     Contacts&                               contacts();
+    // `node`: which one said `why`, a word of `openferry::no`; `away`: it was not reached. Without one nobody is known who takes it.
+    struct Why {
+        std::string node, why;
+    };
     struct Stands {
         std::size_t waiting { 0 }, kept { 0 }, paths { 0 }, contacts { 0 };    // letters that wait to go; that wait for others
         std::vector<std::string> inboxes;                                         // where this node waits now
+        std::map<std::string, Why> why;                                           // by whom a letter is to: what became of it when it was tried last
     };
     Stands                                  stands() const;
 
@@ -112,6 +129,10 @@ constexpr std::size_t kAsked = 8;         // nodes a question is passed on to
 constexpr int         kPassedOn = 30;     // questions a minute one node has passed on
 constexpr std::size_t kCarriers = 16;
 constexpr auto        kIdle = std::chrono::seconds{60};
+constexpr auto        kCold = std::chrono::seconds{60};     // an address that did not answer is tried after the others for so long
+constexpr auto        kSoon = std::chrono::seconds{3};      // over a path that was open already: it may have gone with the network it was on
+constexpr auto        kSeeks = std::chrono::seconds{2};     // one that is asked for on the link answers within this, or is not there
+constexpr auto        kSlept = std::chrono::seconds{30};    // the clock went on by so much more than this program did
 
 // Every stream there is, so that all of them can be ended at once.
 class Streams {
@@ -150,19 +171,33 @@ private:
     std::shared_ptr<Streams> by_;
 };
 
+// One that others may end while it is read.
+class Shared final : public Stream {
+public:
+    explicit Shared(std::shared_ptr<Stream> of) : of_(std::move(of)) {}
+    std::optional<std::size_t> read(std::span<char> into, milliseconds most) override { return of_->read(into, most); }
+    bool write(std::string_view bytes) override { return of_->write(bytes); }
+    void end() override { of_->end(); }
+
+private:
+    std::shared_ptr<Stream> of_;
+};
+
 // Threads that end by themselves; whoever ends the crew has ended what they wait for.
 class Crew {
 public:
     ~Crew() { join(); }
-    void start(std::function<void()> does) {
+    // False: it is over, and nothing is started.
+    bool start(std::function<void()> does) {
         const std::scoped_lock held{lock_};
         std::erase_if(all_, [](const One& one) { return one.over->load(); });
-        if (closed_) return;
+        if (closed_) return false;
         auto over = std::make_shared<std::atomic<bool>>(false);
         all_.push_back({over, std::jthread{[over, does = std::move(does)] {
             does();
             over->store(true);
         }}});
+        return true;
     }
     void join() {
         std::list<One> all;
@@ -188,6 +223,7 @@ struct Asks {
     std::mutex        lock;
     Lines             lines;
     Clock::time_point used { Clock::now() };
+    bool              old { false };    // something was asked over it
     explicit Asks(Way way) : lines(std::move(way)) {}
 };
 
@@ -203,6 +239,7 @@ struct Meeting {
 struct Due {
     Clock::time_point next {};
     milliseconds      rest { 0 };
+    Ferry::Why        why;    // it did not go
 };
 
 Json yes() { return {{"ok", true}}; }
@@ -250,18 +287,23 @@ struct Ferry::Impl {
     std::map<std::string, std::shared_ptr<Meeting>, std::less<>>  meetings;
     std::map<std::string, std::shared_ptr<Asks>, std::less<>>     asks;
     std::map<std::string, std::string, std::less<>>               near;        // where one of the domain listens on this link
+    std::map<std::string, Clock::time_point, std::less<>>         cold;        // addresses that did not answer, and when
+    std::multimap<std::string, Clock::time_point, std::less<>>    tried;       // those that are being tried, and since when
+    std::map<std::string, std::set<std::string>, std::less<>>     fetched;     // for whom letters were asked for, by the node that keeps them
+    std::map<std::string, std::weak_ptr<Stream>, std::less<>>     holds;       // the paths on which this node waits
     std::map<std::string, std::size_t, std::less<>>               paths;       // that others opened, by whom
     std::map<std::string, std::pair<Clock::time_point, int>, std::less<>> passed_on;
     std::set<std::string>                waits_at, waiting;                    // inboxes: seen to; where the wait stands
     std::uint64_t                        changes { 0 };
 
+    std::stop_source                     ends;
     Crew                                 crew;
     std::jthread                         carries;
 
     Impl(std::filesystem::path root, System& system, std::vector<std::unique_ptr<Maker>> makers, Bounds bounds)
         : system(system), bounds(bounds), makers(std::move(makers)), self(system.node()),
           proof(self, [&system, name = self] { return system.card(name); }, [&system, name = self](oself::Statement s) { return system.sign(name, std::move(s)); }),
-          contacts(root / "contacts", bounds.contacts, bounds.given), kept(root / "kept", bounds.letters, bounds.room), out(root / "out", bounds.letters, bounds.room) {
+          contacts(root / "contacts", bounds.contacts, bounds.given, bounds.silent), kept(root / "kept", bounds.letters, bounds.room), out(root / "out", bounds.letters, bounds.room) {
         carries = std::jthread{[this] { see_to_all(); }};
     }
     ~Impl() {
@@ -275,6 +317,7 @@ struct Ferry::Impl {
             }
         }
         wakes.notify_all();
+        ends.request_stop();
         streams->end();
         crew.join();
         carries.join();
@@ -295,60 +338,156 @@ struct Ferry::Impl {
 
     // ── reaching a node ─────────────────────────────────────────────
 
-    std::expected<std::unique_ptr<Path>, std::string> direct(std::string_view node) {
-        std::vector<At> to;
-        {
-            const std::scoped_lock held{lock};
-            if (const auto it = near.find(node); it != near.end()) to.push_back({"tcp", it->second});
+    // The first of several that gives something. Each is begun a moment after the one before it, or as soon as all of those have
+    // failed: one that does not answer keeps nobody waiting. Else why the last of them did not.
+    template <class T>
+    using Tries = std::vector<std::function<std::expected<T, std::string>()>>;
+    template <class T>
+    std::expected<T, std::string> first_of(Tries<T> tries, std::string why) {
+        if (tries.size() == 1) return tries.front()();
+        struct Race {
+            std::mutex               lock;
+            std::condition_variable  done;
+            std::optional<T>         won;
+            std::vector<std::string> whys;
+            std::size_t              failed { 0 };
+        };
+        const auto       race = std::make_shared<Race>();
+        std::unique_lock held{race->lock};
+        race->whys.resize(tries.size());
+        for (std::size_t i = 0; i < tries.size() && !race->won; ++i) {
+            const auto goes = crew.start([race, i, does = std::move(tries[i])] {
+                auto got = does();    // one that comes too late ends with this thread
+                const std::scoped_lock held{race->lock};
+                if (!got) ++race->failed, race->whys[i] = std::move(got.error());
+                else if (!race->won) race->won = std::move(*got);
+                race->done.notify_all();
+            });
+            if (!goes) return std::unexpected("this node is ending");
+            const auto over = [&] { return race->won || race->failed == i + 1; };
+            if (i + 1 < tries.size()) race->done.wait_for(held, openferry::later, over);
+            else race->done.wait(held, over);
         }
-        if (const auto known = contacts.find(node))
-            if (const auto reach = read_reach(known->card().statement.body, system.now())) to.append_range(reach->at);
-        std::string why = "it does not say where it is";
-        for (const auto& at : to) {
-            const auto maker = std::ranges::find(makers, at.by, [](const auto& m) { return m->by(); });
-            if (maker == makers.end()) continue;
-            auto way = (*maker)->reach(at.to, bounds.opens);
-            if (!way) {
-                why = std::move(way.error());
-                continue;
-            }
-            auto path = open_path(seen(std::move(*way)), proof, [&](const oself::Card& is) { return is.name() == node; }, system.now(), bounds.opens);
-            if (path) {
-                met((*path)->peer());
-                return path;
-            }
-            why = std::move(path.error());
-        }
-        return std::unexpected(std::move(why));
+        if (race->won) return std::move(*std::exchange(race->won, std::nullopt));
+        return std::unexpected(race->whys.empty() ? std::move(why) : std::move(race->whys.back()));
     }
 
-    // Through one that both reach: where it takes its letters, or one of this node's own.
-    std::expected<std::unique_ptr<Path>, std::string> relayed(std::string_view node) {
+    // Where a node is found: on this link, and where its card says.
+    std::vector<At> places(std::string_view node) {
+        std::vector<At> out;
+        {
+            const std::scoped_lock held{lock};
+            if (const auto it = near.find(node); it != near.end()) out.push_back({"tcp", it->second});
+        }
+        if (const auto known = contacts.find(node))
+            if (const auto reach = read_reach(known->card().statement.body, system.now()))
+                for (const auto& at : reach->at)
+                    if (std::ranges::none_of(out, [&](const At& one) { return one.by == at.by && one.to == at.to; }) && std::ranges::any_of(makers, [&](const auto& m) { return m->by() == at.by; })) out.push_back(at);
+        return out;
+    }
+    bool is_cold(const std::string& at) {
+        const std::scoped_lock held{lock};
+        const auto now = Clock::now();
+        if (const auto it = cold.find(at); it != cold.end() && now - it->second < kCold) return true;
+        const auto it = tried.find(at);    // it says nothing to somebody else
+        return it != tried.end() && now - it->second >= openferry::later / 2;
+    }
+    // Whether nothing says that it is to be reached: no address, or none that answered lately.
+    bool is_cold_node(std::string_view node) { return std::ranges::all_of(places(node), [&](const At& at) { return is_cold(at.to); }); }
+
+    std::expected<std::unique_ptr<Path>, std::string> at(const At& to, const std::string& node) {
+        const auto maker = std::ranges::find(makers, to.by, [](const auto& m) { return m->by(); });
+        auto       since = [&] { const std::scoped_lock held{lock}; return tried.emplace(to.to, Clock::now()); }();
+        auto       way   = (*maker)->reach(to.to, bounds.opens, ends.get_token());
+        {
+            const std::scoped_lock held{lock};
+            tried.erase(since);
+            std::erase_if(cold, [now = Clock::now()](const auto& one) { return now - one.second > kCold; });
+            if (way) cold.erase(to.to);
+            else {
+                cold.insert_or_assign(to.to, Clock::now());
+                std::erase_if(near, [&](const auto& one) { return one.second == to.to; });    // it says so where it is there again
+            }
+        }
+        if (!way) return std::unexpected(std::move(way.error()));
+        auto path = open_path(seen(std::move(*way)), proof, [&](const oself::Card& is) { return is.name() == node; }, system.now(), bounds.opens);
+        if (path) met((*path)->peer());
+        return path;
+    }
+    using Paths = Tries<std::unique_ptr<Path>>;
+    void add_direct(Paths& into, const std::string& node, bool colds) {
+        for (auto& to : places(node))
+            if (is_cold(to.to) == colds) into.push_back([this, to = std::move(to), node] { return at(to, node); });
+    }
+    std::expected<std::unique_ptr<Path>, std::string> direct(std::string_view node) {
+        Paths tries;
+        for (const bool colds : {false, true}) add_direct(tries, std::string{node}, colds);
+        return tries.empty() ? std::unexpected("it does not say where it is") : first_of(std::move(tries), {});
+    }
+
+    // Over a stream that another node joined to one of that node's.
+    std::expected<std::unique_ptr<Path>, std::string> over_it(Way way, const std::string& node) {
+        auto path = open_path(std::move(way), proof, [&](const oself::Card& is) { return is.name() == node; }, system.now(), bounds.opens);
+        if (path) met((*path)->peer());
+        return path;
+    }
+    // By every way there is to it: it waits here; where it is; through one that both reach, where it takes its letters or one of this
+    // node's own; where it says that it is now, for one of its own that is asked for on the link; where a newer card of it says so; and
+    // where it did not answer lately.
+    std::expected<std::unique_ptr<Path>, std::string> any_way(const std::string& node) {
+        Paths tries;
+        const auto own = system.domain().nodes;
+        {
+            const std::scoped_lock held{lock};
+            if (waiters.contains(node)) tries.push_back([this, node]() -> std::expected<std::unique_ptr<Path>, std::string> {
+                auto way = comes(node);
+                return way ? over_it(std::move(way), node) : std::unexpected(std::string{no::away});
+            });
+        }
+        add_direct(tries, node, false);
         std::vector<std::string> by;
         if (const auto known = contacts.find(node))
             if (const auto reach = read_reach(known->card().statement.body, system.now())) by = reach->inbox;
         by.append_range(system.inbox());
-        by.append_range(system.domain().nodes);
-        std::string why = "nobody that both reach is known";
-        const auto  over_it = [&](Way way) -> std::unique_ptr<Path> {
-            auto path = open_path(std::move(way), proof, [&](const oself::Card& is) { return is.name() == node; }, system.now(), bounds.opens);
-            if (path) return met((*path)->peer()), std::move(*path);
-            why = std::move(path.error());
-            return nullptr;
-        };
-        // It takes its letters here: it is told to come for this as well.
-        if (auto way = comes(std::string{node}))
-            if (auto path = over_it(std::move(way))) return path;
-        for (const auto& relay : way(self, {}, by, {})) {
-            if (relay == node) continue;
-            auto to = opened(direct(relay), openferry::For::relay, {{"to", node}});
-            if (!to) {
-                why = std::move(to.error());
-                continue;
-            }
-            if (auto path = over_it(std::move(*to))) return path;
-        }
-        return std::unexpected(std::move(why));
+        by.append_range(own);
+        // What one that both reach says of it tells more than that an address did not answer.
+        const auto said = std::make_shared<std::pair<std::mutex, std::string>>();
+        for (auto& relay : way(self, {}, by, {}))
+            if (relay != node && !places(relay).empty()) tries.push_back([this, relay = std::move(relay), node, said]() -> std::expected<std::unique_ptr<Path>, std::string> {
+                auto to = opened(direct(relay), openferry::For::relay, {{"to", node}});
+                if (to) return over_it(std::move(*to), node);
+                const std::scoped_lock held{said->first};
+                said->second = to.error();
+                return std::unexpected(std::move(to.error()));
+            });
+        if (std::ranges::contains(own, node)) tries.push_back([this, node] { return sought(node); });
+        tries.push_back([this, node] { return asked(node); });
+        add_direct(tries, node, true);
+        auto                   path = first_of(std::move(tries), {});
+        const std::scoped_lock held{said->first};
+        if (!path && !said->second.empty()) return std::unexpected(said->second);
+        return path;
+    }
+    std::expected<std::unique_ptr<Path>, std::string> asked(const std::string& node) {
+        const auto was = places(node);
+        if (!ask(node, openferry::turns)) return std::unexpected(std::string{no::away});
+        Paths tries;
+        for (auto& to : places(node))
+            if (std::ranges::none_of(was, [&](const At& one) { return one.by == to.by && one.to == to.to; })) tries.push_back([this, to = std::move(to), node] { return at(to, node); });
+        return tries.empty() ? std::unexpected(std::string{no::away}) : first_of(std::move(tries), {});
+    }
+    std::expected<std::unique_ptr<Path>, std::string> sought(const std::string& node) {
+        const auto where = [&] { const auto it = near.find(node); return it == near.end() ? std::string{} : it->second; };
+        std::unique_lock held{lock};
+        const auto was = where();
+        held.unlock();
+        system.seeks();
+        held.lock();
+        wakes.wait_for(held, kSeeks, [&] { return over || where() != was; });
+        if (over || where() == was) return std::unexpected(std::string{no::away});
+        const At now{"tcp", where()};
+        held.unlock();
+        return at(now, node);
     }
 
     std::expected<Way, std::string> opened(std::expected<std::unique_ptr<Path>, std::string> path, openferry::For what, Json more) {
@@ -369,11 +508,13 @@ struct Ferry::Impl {
 
     // ── what this node asks another ─────────────────────────────────
 
-    std::shared_ptr<Asks> asks_to(std::string_view node, bool anew) {
+    // `was`: one that did not do any more; it is none from then on.
+    std::shared_ptr<Asks> asks_to(std::string_view node, const std::shared_ptr<Asks>& was) {
         {
             const std::scoped_lock held{lock};
-            if (anew) asks.erase(std::string{node});
-            else if (const auto it = asks.find(node); it != asks.end()) return it->second;
+            const auto it = asks.find(node);
+            if (it != asks.end() && it->second != was) return it->second;
+            if (it != asks.end()) asks.erase(it);
         }
         auto way = opened(direct(node), openferry::For::letters, Json::object());
         if (!way) return nullptr;
@@ -382,24 +523,37 @@ struct Ferry::Impl {
         return asks.insert_or_assign(std::string{node}, one).first->second;
     }
 
-    // `does` has the path for itself; it gives nothing where the path had ended, and is done again over a new one then.
+    // `does` has the path for itself, and so long for the first answer; it gives nothing where the path had ended, and is done again over
+    // a new one then. Where one that was open already says nothing, the network it was on may be gone: what waits there begins anew too.
     template <class T>
-    std::optional<T> over_letters(std::string_view node, const std::function<std::optional<T>(Lines&)>& does) {
-        for (const bool anew : {false, true}) {
-            const auto one = asks_to(node, anew);
+    std::optional<T> over_letters(std::string_view node, const std::function<std::optional<T>(Lines&, milliseconds)>& does) {
+        std::shared_ptr<Asks> was;
+        for (int i = 0; i < 2; ++i) {
+            const auto one = asks_to(node, was);
             if (!one) return std::nullopt;
             const std::scoped_lock held{one->lock};
+            const bool             old = std::exchange(one->old, true);
             one->used = Clock::now();
-            if (auto done = does(one->lines)) return done;
-            if (is_over()) return std::nullopt;
+            if (auto done = does(one->lines, old ? std::min<milliseconds>(kSoon, bounds.answers) : bounds.answers)) return done;
+            if (is_over() || !old) return std::nullopt;
+            waits_anew(node);
+            was = one;
         }
         return std::nullopt;
     }
     std::optional<Json> question(std::string_view node, const Json& asked, std::string_view after = {}) {
-        return over_letters<Json>(node, [&](Lines& lines) -> std::optional<Json> {
+        return over_letters<Json>(node, [&](Lines& lines, milliseconds most) -> std::optional<Json> {
             if (!lines.say(asked) || (!after.empty() && !lines.write(after))) return std::nullopt;
-            return lines.object(bounds.answers);
+            return lines.object(most);
         });
+    }
+    void waits_anew(std::string_view node) {
+        std::shared_ptr<Stream> on;
+        {
+            const std::scoped_lock held{lock};
+            if (const auto it = holds.find(node); it != holds.end()) on = it->second.lock();
+        }
+        if (on) on->end();
     }
 
     std::string with_nodes(std::string card) {
@@ -415,11 +569,12 @@ struct Ferry::Impl {
     }
 
     // The cards of an answer: whom it was asked of, and the nodes of its inbox.
-    bool learn(std::string_view name, std::string_view text) {
+    // `by`: it was not asked, and says this of one that is not known by anything else.
+    bool learn(std::string_view name, std::string_view text, std::string_view by = {}) {
         const auto read = read_text(text);
         if (!read || read->cards.empty() || read->cards.front().from != name) return false;
         const auto now = system.now();
-        const auto took = contacts.take(read->cards.front().text(), now);
+        const auto took = contacts.take(read->cards.front().text(), now, contacts.find(name) ? std::string_view{} : by);
         if (!took) return false;
         const auto reach = read_reach(read->cards.front().body, now);
         for (const auto& card : read->cards | std::views::drop(1))
@@ -438,19 +593,28 @@ struct Ferry::Impl {
         if (const auto known = contacts.find(name)) {
             const auto reach = read_reach(known->card().statement.body, system.now());
             const bool node  = known->card().keys.subject() == openself::Subject::node;
-            for (const auto& at : way(self, node ? name : std::string_view{}, reach ? reach->inbox : std::vector<std::string>{}, {}))
-                if (at != but && ask_there(at, name, 0)) return true;
+            if (ask_all(way(self, node ? name : std::string_view{}, reach ? reach->inbox : std::vector<std::string>{}, {}), name, 0, but)) return true;
         }
         if (turns <= 0) return false;
         auto whom = system.domain().nodes;
         whom.append_range(contacts.nodes(kAsked));
-        std::size_t asked = 0;
-        for (const auto& at : way(self, {}, whom, {})) {
-            if (at == but || at == name) continue;
-            if (asked++ == kAsked || is_over()) break;
-            if (ask_there(at, name, turns - 1)) return true;
-        }
-        return false;
+        auto all = way(self, {}, whom, {});
+        std::erase(all, name);
+        return ask_all(std::move(all), name, turns - 1, but);
+    }
+    // Those that are to be reached first, and of all of them the first that knows.
+    bool ask_all(std::vector<std::string> whom, std::string_view name, int turns, std::string_view but) {
+        std::erase(whom, but);
+        std::erase_if(whom, [&](const std::string& at) { return places(at).empty(); });
+        std::ranges::stable_partition(whom, [&](const std::string& at) { return !is_cold_node(at); });
+        if (whom.size() > kAsked) whom.resize(kAsked);
+        Tries<bool> tries;
+        for (auto& at : whom)
+            tries.push_back([this, at = std::move(at), name = std::string{name}, turns]() -> std::expected<bool, std::string> {
+                if (ask_there(at, name, turns)) return true;
+                return std::unexpected(std::string{no::unknown});
+            });
+        return !tries.empty() && first_of(std::move(tries), {}).has_value();
     }
 
     // ── letters on their way ────────────────────────────────────────
@@ -464,8 +628,19 @@ struct Ferry::Impl {
         return true;
     }
 
-    // One letter: whether it is over with, for it was taken or is to be sealed again.
-    bool carry(const Letter& letter, std::string_view from, std::set<std::string>& away) {
+    // Whether letters to it are kept here: they are to one this system takes them for, or its own word is that such a node takes them.
+    bool keeps_for(std::string_view name) {
+        if (system.takes(name)) return true;
+        std::set<std::string> by;
+        {
+            const std::scoped_lock held{lock};
+            if (const auto it = takers.find(name); it != takers.end()) by = it->second;
+        }
+        return std::ranges::any_of(by, [&](const std::string& node) { return system.takes(node); });
+    }
+
+    // One letter: whether it is over with, for it was taken or is to be sealed again; else why not, of the last one that said something.
+    bool carry(const Letter& letter, std::string_view from, std::set<std::string>& away, Ferry::Why& why) {
         const bool own = from.empty();
         if (!system.card(letter.to).empty()) {
             const auto given = system.given(letter, self);
@@ -481,6 +656,7 @@ struct Ferry::Impl {
             const auto answer = question(at, {{"put", letter.line()}}, letter.bytes);
             if (!answer) {
                 away.insert(at);
+                if (why.why.empty() || why.why == no::away) why = {at, std::string{no::away}};
                 return false;
             }
             if (answer->value("took", false)) {
@@ -488,7 +664,10 @@ struct Ferry::Impl {
                 if (own) system.went(letter, at);
                 return true;
             }
-            if (answer->value("no", std::string{}) != no::key) return false;
+            if (const auto no = answer->value("no", std::string{}); no != no::key) {
+                why = {at, no};
+                return false;
+            }
             const auto card = oself::text_in(*answer, "card");
             if (!card || !learn(letter.to, *card)) return false;
             if (own) system.stays(letter, *card);
@@ -497,7 +676,7 @@ struct Ferry::Impl {
         const auto there = way(self, node ? letter.to : std::string{}, reach ? reach->inbox : std::vector<std::string>{}, {});
         if (std::ranges::any_of(there, offer)) return true;
         // Its receiver takes its letters here.
-        if (reach && std::ranges::contains(reach->inbox, self) && system.takes(letter.to) && keeps(letter, own ? self : std::string{from})) {
+        if (reach && std::ranges::contains(reach->inbox, self) && keeps_for(letter.to) && keeps(letter, own ? self : std::string{from})) {
             if (own) system.went(letter, self);
             return true;
         }
@@ -516,7 +695,8 @@ struct Ferry::Impl {
                 letter = out.one(name, digest, system.now());
                 from   = out.from(name, digest);
             }
-            const bool done = !letter || carry(*letter, from, away);
+            Ferry::Why why;
+            const bool done = !letter || carry(*letter, from, away, why);
             const std::scoped_lock held{lock};
             const auto key = std::format("{}/{}", name, digest);
             if (done) {
@@ -525,6 +705,7 @@ struct Ferry::Impl {
             } else if (const auto it = due.find(key); it != due.end()) {
                 it->second.rest = std::clamp(it->second.rest * 2, bounds.again, bounds.seldom);
                 it->second.next = Clock::now() + it->second.rest;
+                it->second.why  = std::move(why);
             }
         }
         const std::scoped_lock held{lock};
@@ -540,6 +721,7 @@ struct Ferry::Impl {
                 for (const auto& digest : out.digests(name)) due.try_emplace(std::format("{}/{}", name, digest));
         }
         auto minute = Clock::now();
+        auto here   = system.now();    // at `minute`
         for (;;) {
             const auto inboxes = system.inbox();
             std::vector<Letter> ended;
@@ -560,7 +742,7 @@ struct Ferry::Impl {
                 }
                 for (const auto& at : inboxes)
                     if (at != self && waits_at.insert(at).second) crew.start([this, at] { wait_at(at); });
-                if (now - minute >= kIdle) {
+                if (now - minute >= bounds.looks) {
                     static_cast<void>(kept.forget_old(system.now()));
                     for (auto& letter : out.forget_old(system.now())) {
                         due.erase(std::format("{}/{}", letter.to, letter.digest()));
@@ -572,10 +754,13 @@ struct Ferry::Impl {
                     held.unlock();
                     static_cast<void>(contacts.lived(std::chrono::duration_cast<milliseconds>(now - minute)));
                     contacts.save();
+                    // The clock went on while this program did not: the computer slept, and may be somewhere else.
+                    const auto then = std::exchange(here, system.now());
+                    if (milliseconds{here - then} - std::chrono::duration_cast<milliseconds>(now - minute) > kSlept) wakes_up();
                     minute = now;
                     held.lock();
                 }
-                auto next = minute + kIdle;
+                auto next = minute + bounds.looks;
                 for (const auto& [key, d] : due)
                     if (!carried.contains(key.substr(0, key.find('/'))) && d.next > now) next = std::min(next, d.next);
                 const auto from = changes;
@@ -597,11 +782,18 @@ struct Ferry::Impl {
                     const std::scoped_lock held{lock};
                     waiting.insert(node);
                 }
-                Lines lines{std::move(*way)};
+                const std::shared_ptr<Stream> path{std::move(*way)};
+                {
+                    const std::scoped_lock held{lock};
+                    holds.insert_or_assign(node, path);
+                }
+                Lines lines{std::make_unique<Shared>(path)};
                 fetch_from(node);
                 hears_of(lines, node);
                 const std::scoped_lock held{lock};
                 waiting.erase(node);
+                holds.erase(node);
+                fetched.erase(node);
             }
             if (!rests(rest)) break;
             rest = std::min<milliseconds>(rest * 2, std::chrono::minutes{5});
@@ -633,16 +825,37 @@ struct Ferry::Impl {
         if (auto path = answer_path(std::move(*way), proof, system.now(), bounds.opens)) serve(std::move(*path));
     }
 
-    void fetch_from(const std::string& node) {
+    // Paths that were open lead nowhere, and nobody of one's own is known to be where they were.
+    void wakes_up() {
+        std::vector<std::shared_ptr<Stream>> all;
+        {
+            const std::scoped_lock held{lock};
+            for (auto& one : holds | std::views::values) all.push_back(one.lock());
+            asks.clear();
+            near.clear();
+            for (auto& one : due | std::views::values) one = {};
+            ++changes;
+        }
+        for (auto& one : all)
+            if (one) one->end();
+        system.seeks();
+    }
+
+    // For each of this system, what is kept there: by that the node learns for whom it is to keep letters as well.
+    void fetch_from(const std::string& node, bool only_new = false) {
         const auto now = system.now();
         for (const auto& subject : system.subjects()) {
+            {
+                const std::scoped_lock held{lock};
+                if (!fetched[node].insert(subject).second && only_new) continue;
+            }
             const auto says = system.sign(subject, {.kind = std::string{openferry::kind::takes}, .from = subject, .to = {node}, .when = now,
                                                     .until = now + std::chrono::milliseconds{std::chrono::hours{1}}.count(), .body = {{"node", self}}});
             if (!says) continue;
             const Json asked {{"take", subject}, {"by", system.card(subject) + says->text()}};
             for (std::size_t came = kAtATime; came == kAtATime && !is_over();) {
-                came = over_letters<std::size_t>(node, [&](Lines& lines) -> std::optional<std::size_t> {
-                    const auto answer = lines.say(asked) ? lines.object(bounds.answers) : std::nullopt;
+                came = over_letters<std::size_t>(node, [&](Lines& lines, milliseconds most) -> std::optional<std::size_t> {
+                    const auto answer = lines.say(asked) ? lines.object(most) : std::nullopt;
                     if (!answer) return std::nullopt;
                     const auto n = oself::number_in(*answer, "letters");
                     if (!n || std::cmp_greater(*n, kAtATime)) return 0;
@@ -763,7 +976,7 @@ struct Ferry::Impl {
         }
         const auto known = contacts.find(letter.to);
         const auto reach = known ? read_reach(known->card().statement.body, system.now()) : Result<Reach>{std::unexpected(Fault::closed)};
-        if (system.takes(letter.to) && (!reach || std::ranges::contains(reach->inbox, self))) return keeps(letter, from) ? Json{{"took", true}} : refuses(no::full);
+        if (keeps_for(letter.to) && (!reach || std::ranges::contains(reach->inbox, self))) return keeps(letter, from) ? Json{{"took", true}} : refuses(no::full);
         if (std::ranges::contains(system.domain().nodes, from)) return put_out(letter, from) ? Json{{"took", true}} : refuses(no::full);
         return refuses(no::nobody);
     }
@@ -791,11 +1004,11 @@ struct Ferry::Impl {
     bool gives(Lines& lines, const std::string& peer, const std::string& name, const std::string& by) {
         const auto now  = system.now();
         const auto read = read_text(by);
-        const bool may  = system.takes(name) && read && !read->cards.empty() && read->rest.size() == 1 && learn(name, by);
+        const bool may  = (system.takes(name) || system.takes(peer)) && read && !read->cards.empty() && read->rest.size() == 1 && learn(name, by, peer);
         const auto known = may ? contacts.find(name) : std::nullopt;
         const auto says  = known ? known->check(read->rest.front().text(), now) : oself::Result<oself::Statement>{std::unexpected(openself::Fault::author)};
         if (!says || says->kind != openferry::kind::takes || !std::ranges::contains(says->to, self) || oself::text_in(says->body, "node") != peer) return lines.say(refuses(no::nobody));
-        contacts.passed(name);
+        contacts.passed(name, false);
         std::vector<Letter> all;
         {
             const std::scoped_lock held{lock};
@@ -815,7 +1028,7 @@ struct Ferry::Impl {
         if (auto own = system.card(name); !own.empty()) return {{"card", with_nodes(std::move(own))}};
         const auto told = [&]() -> std::optional<Json> {
             const auto known = contacts.find(name);
-            if (!known || (!known->card().introduce && !system.takes(name))) return std::nullopt;
+            if (!known || (!known->card().introduce && !keeps_for(name))) return std::nullopt;
             return Json{{"card", with_nodes(known->card().statement.text())}};
         };
         if (auto is = told()) return std::move(*is);
@@ -928,25 +1141,49 @@ Contacts& Ferry::contacts() { return impl_->contacts; }
 void Ferry::heard(std::string at) {
     auto& of = *impl_;
     of.crew.start([&of, at = std::move(at)] {
+        // One that is known to be there says it once a minute, and is not asked who it is each time.
+        {
+            const std::scoped_lock held{of.lock};
+            if (std::ranges::contains(of.near | std::views::values, at) && !of.cold.contains(at)) return;
+        }
         const auto maker = std::ranges::find(of.makers, std::string_view{"tcp"}, [](const auto& m) { return m->by(); });
-        auto       way   = maker == of.makers.end() ? std::unexpected(std::string{}) : (*maker)->reach(at, of.bounds.opens);
+        auto       way   = maker == of.makers.end() ? std::unexpected(std::string{}) : (*maker)->reach(at, of.bounds.opens, of.ends.get_token());
         if (!way) return;
-        const auto nodes = of.system.domain().nodes;
+        auto nodes = of.system.domain().nodes;
+        nodes.append_range(of.system.expects());
         const auto path  = open_path(of.seen(std::move(*way)), of.proof, [&](const oself::Card& is) { return std::ranges::contains(nodes, is.name()); }, of.system.now(), of.bounds.opens);
         if (!path) return;
         // Where it is comes first: whoever finds that it is known can reach it.
         {
             const std::scoped_lock held{of.lock};
+            of.cold.erase(at);
             of.near.insert_or_assign((*path)->name(), at);
-        }
-        of.met((*path)->peer());
-        {
-            const std::scoped_lock held{of.lock};
             ++of.changes;
             for (auto& one : of.due | std::views::values) one = {};
         }
+        of.met((*path)->peer());
         of.wakes.notify_all();
+        of.system.found((*path)->name());
     });
+}
+
+bool Ferry::lacks() const {
+    const auto& of = *impl_;
+    for (const auto& node : of.system.domain().nodes) {
+        if (node == of.self) continue;
+        {
+            const std::scoped_lock held{of.lock};
+            if (of.near.contains(node) || of.waiters.contains(node) || of.waiting.contains(node)) continue;
+        }
+        const auto known = of.contacts.find(node);
+        const auto reach = known ? read_reach(known->card().statement.body, of.system.now()) : Result<Reach>{std::unexpected(Fault::closed)};
+        if (!reach || (reach->at.empty() && std::ranges::all_of(reach->inbox, [&](const std::string& one) { return one == node; }))) return true;
+    }
+    return false;
+}
+std::vector<std::string> Ferry::nearby() const {
+    const std::scoped_lock held{impl_->lock};
+    return impl_->near | std::views::keys | std::ranges::to<std::vector>();
 }
 
 std::optional<oself::Known> Ferry::ask(std::string_view name) {
@@ -956,8 +1193,7 @@ std::optional<oself::Known> Ferry::ask(std::string_view name) {
 
 std::expected<Way, std::string> Ferry::open(std::string_view node, openferry::For what, Json more) {
     // What it answers where it was reached holds by any other way as well.
-    auto path = impl_->direct(node);
-    return impl_->opened(path ? std::move(path) : impl_->relayed(node), what, std::move(more));
+    return impl_->opened(impl_->any_way(std::string{node}), what, std::move(more));
 }
 
 std::expected<void, std::string> Ferry::fetch(std::string_view node, std::string_view digest, std::uint64_t most, const std::function<bool(std::string_view)>& into) {
@@ -991,12 +1227,15 @@ std::string Ferry::cards_of(std::string_view name) {
 }
 
 void Ferry::changed() {
+    std::vector<std::string> waits;
     {
         const std::scoped_lock held{impl_->lock};
         ++impl_->changes;
         for (auto& one : impl_->due | std::views::values) one = {};
+        waits.assign_range(impl_->waiting);
     }
     impl_->wakes.notify_all();
+    for (auto& node : waits) impl_->crew.start([of = impl_.get(), node = std::move(node)] { of->fetch_from(node, true); });
 }
 
 Ferry::Stands Ferry::stands() const {
@@ -1007,6 +1246,8 @@ Ferry::Stands Ferry::stands() const {
     out.kept    = impl_->kept.size();
     for (const auto n : impl_->paths | std::views::values) out.paths += n;
     out.inboxes.assign(impl_->waiting.begin(), impl_->waiting.end());
+    for (const auto& [key, one] : impl_->due)
+        if (one.rest.count() != 0) out.why.insert_or_assign(key.substr(0, key.find('/')), one.why);
     return out;
 }
 

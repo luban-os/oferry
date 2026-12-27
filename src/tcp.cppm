@@ -11,8 +11,8 @@ class Maker {
 public:
     virtual ~Maker() = default;
     virtual std::string_view                by() const = 0;
-    // Within `most`; else why not, in a line.
-    virtual std::expected<Way, std::string> reach(std::string_view to, milliseconds most) = 0;
+    // Within `most`, and not after `enough`; else why not, in a line.
+    virtual std::expected<Way, std::string> reach(std::string_view to, milliseconds most, std::stop_token enough = {}) = 0;
 };
 
 // The addresses of a name of the DNS; without it a node is reached by its address alone.
@@ -25,6 +25,8 @@ struct Place {
     std::uint16_t port { 0 };
 };
 std::optional<Place> place_in(std::string_view text);
+// Whether anybody can come to it: no address that only a computer, a link or a private network has. Of a name nobody knows.
+bool is_for_all(std::string_view place);
 
 // Where others come in: `0.0.0.0:7411`, `[::]:0`. Whoever comes is given to `comes`, which does not keep the door waiting.
 class Door {
@@ -73,7 +75,7 @@ private:
 // openkal's connect waits as long as the system does. It is made on a thread of its own, and nobody waits longer than they said.
 struct Tried {
     std::mutex                     lock;
-    std::condition_variable        done;
+    std::condition_variable_any    done;
     std::optional<ipc::connection> made;
     std::string                    why { "it did not answer in time" };
     bool                           over { false };
@@ -83,7 +85,7 @@ class Tcp final : public Maker {
 public:
     explicit Tcp(Resolve resolve) : resolve_(std::move(resolve)) {}
     std::string_view by() const override { return "tcp"; }
-    std::expected<Way, std::string> reach(std::string_view to, milliseconds most) override {
+    std::expected<Way, std::string> reach(std::string_view to, milliseconds most, std::stop_token enough) override {
         const auto place = place_in(to);
         if (!place) return std::unexpected("it is no address");
         std::vector<net::address> all;
@@ -103,9 +105,10 @@ public:
                 tried->done.notify_all();
             }}.detach();
             std::unique_lock held{tried->lock};
-            tried->done.wait_until(held, until, [&] { return tried->over; });
+            tried->done.wait_until(held, enough, until, [&] { return tried->over; });
             if (tried->made) return std::make_unique<Connection>(std::move(*std::exchange(tried->made, std::nullopt)));
             why = tried->why;
+            if (enough.stop_requested()) break;
         }
         return std::unexpected(std::move(why));
     }
@@ -133,6 +136,21 @@ std::optional<Place> place_in(std::string_view text) {
         return std::nullopt;
     }
     return Place{std::string{host}, static_cast<std::uint16_t>(n)};
+}
+
+bool is_for_all(std::string_view text) {
+    const auto place = place_in(text);
+    if (!place) return false;
+    unsigned a = 0, b = 0;
+    if (place->host.contains(':')) {
+        const auto host = place->host | std::views::transform([](char c) { return c >= 'A' && c <= 'F' ? static_cast<char>(c + 32) : c; }) | std::ranges::to<std::string>();
+        // fc00::/7, fe80::/10, and the two that no other computer has.
+        return !(host == "::1" || host == "::" || host.starts_with("fc") || host.starts_with("fd") || host.starts_with("fe8") || host.starts_with("fe9") || host.starts_with("fea") || host.starts_with("feb"));
+    }
+    if (place->host.find_first_not_of("0123456789.") != place->host.npos) return place->host != "localhost" && !place->host.ends_with(".local") && !place->host.ends_with(".localhost");
+    const auto* end = place->host.data() + place->host.size();
+    if (const auto one = std::from_chars(place->host.data(), end, a); one.ec == std::errc{} && one.ptr != end) std::from_chars(one.ptr + 1, end, b);
+    return !(a == 0 || a == 10 || a == 127 || (a == 100 && b >= 64 && b < 128) || (a == 169 && b == 254) || (a == 172 && b >= 16 && b < 32) || (a == 192 && b == 168));
 }
 
 struct Door::Impl {
