@@ -1,0 +1,20 @@
+# What oferry promises, each met by at least one case (clause{"ID"}).
+
+# it holds the vectors of openferry
+OFERRY-CONFORMANCE
+# a path is between two that proved their names, and nothing that is changed on it is read
+OFERRY-PATH
+# a letter gets to somebody who is not there, once, whatever ends in between; who carries it cannot read it
+OFERRY-LETTERS
+# two that do not reach one another have a path through one that both reach
+OFERRY-RELAY
+# whom a node knows is bounded, comes of work together, and is forgotten when nothing passed; and it does not say whom it knows
+OFERRY-CONTACTS
+# one of the same domain is found on a link, and nobody else can tell what is said there
+OFERRY-LINK
+# another way of reaching somebody is another maker, and nothing above it changes
+OFERRY-MAKERS
+# what goes with a statement is fetched by its digest, and is what was asked for
+OFERRY-CONTENT
+# whatever strangers send, a node goes on, and what they bring has a bound that is theirs
+OFERRY-STRANGERS

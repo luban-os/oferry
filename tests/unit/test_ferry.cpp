@@ -1,0 +1,529 @@
+// Nodes that send one another letters: in one program, over ways that are no network, and over TCP on this computer.
+import std;
+import luban.oferry;
+import mcpplibs.mtest;
+
+using namespace mcpplibs::mtest;
+namespace oferry = luban::oferry;
+namespace oself  = luban::oself;
+namespace fs     = std::filesystem;
+using oferry::Json;
+using oferry::Letter;
+using oferry::milliseconds;
+using namespace std::chrono_literals;
+
+namespace {
+
+constexpr std::int64_t kDay = 86'400'000;
+
+std::int64_t now_ms() { return std::chrono::duration_cast<milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+oself::Bytes32 seed(std::string_view name) { return *oself::bytes32(oself::sha256(name)); }
+
+bool eventually(const std::function<bool()>& is, milliseconds most = 20s) {
+    for (const auto until = std::chrono::steady_clock::now() + most; std::chrono::steady_clock::now() < until; std::this_thread::sleep_for(5ms))
+        if (is()) return true;
+    return is();
+}
+
+// Which node is reached at which address, and by whom not.
+struct World {
+    std::mutex                                       lock;
+    std::map<std::string, oferry::Ferry*>            at;
+    std::set<std::pair<std::string, std::string>>    apart;    // (from, to): that way there is none
+    std::vector<std::string>                         seen;     // all bytes that went anywhere
+
+    void separate(const std::string& from, const std::string& to) {
+        const std::scoped_lock held{lock};
+        apart.emplace(from, to);
+    }
+};
+
+// Another way of reaching somebody than TCP: the node knows nothing of it but this.
+class Memory final : public oferry::Maker {
+public:
+    Memory(World& world, std::string self) : world_(world), self_(std::move(self)) {}
+    std::string_view by() const override { return "memory"; }
+    std::expected<oferry::Way, std::string> reach(std::string_view to, milliseconds) override {
+        const std::scoped_lock held{world_.lock};
+        const auto it = world_.at.find(std::string{to});
+        if (it == world_.at.end() || world_.apart.contains({self_, std::string{to}})) return std::unexpected("there is no way there");
+        auto [here, there] = oferry::two_ends();
+        it->second->came(std::move(there));
+        return std::move(here);
+    }
+
+private:
+    World&      world_;
+    std::string self_;
+};
+
+struct Subject {
+    oself::Signer                key;
+    oself::KeyLine               line;
+    std::vector<oferry::SealKey> seals {oferry::new_seal_key()};    // the current one last
+    std::uint64_t                n { 0 };
+
+    Subject(openself::Subject what, std::string_view name) : key(oself::signer(seed(name))), line(*oself::begin(what, key, oself::hex(seed("next")), 1'790'000'000'000)) {}
+    const std::string& name() const { return line.name(); }
+};
+
+// One system: a node and an agent of it.
+class Computer final : public oferry::System {
+public:
+    World&                   world;
+    std::string              called;
+    Subject                  is, agent;
+    fs::path                 root;
+    std::mutex               lock;
+    std::vector<std::string> inboxes;    // where the agent takes its letters
+    std::vector<std::string> in_domain;
+    std::optional<oself::Bytes32> secret;
+    std::set<std::string>    takes_for;
+    bool                     relay { false }, introduce { false }, closed { false };
+    std::vector<std::string> got, at_whom;                                             // what came to the agent; who took what it wrote
+    std::vector<std::pair<std::string, std::string>> back;                              // what is to be sealed again, or is over
+    std::map<std::string, std::string> things;
+    std::vector<oferry::At>  where;
+    std::unique_ptr<oferry::Ferry> ferry;
+
+    Computer(World& world, std::string name)
+        : world(world), called(std::move(name)), is(openself::Subject::node, called), agent(openself::Subject::agent, called + "'s agent"),
+          root(fs::temp_directory_path() / std::format("oferry-{:x}-{}", std::random_device{}(), called)) {
+        card(is.name()), card(agent.name());
+    }
+    ~Computer() override {
+        away();
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+
+    void there(oferry::Bounds bounds = quick()) {
+        std::vector<std::unique_ptr<oferry::Maker>> makers;
+        makers.push_back(std::make_unique<Memory>(world, called));
+        makers.push_back(oferry::tcp());
+        ferry = std::make_unique<oferry::Ferry>(root, *this, std::move(makers), bounds);
+        const std::scoped_lock held{world.lock};
+        world.at[called] = ferry.get();
+    }
+    void away() {
+        {
+            const std::scoped_lock held{world.lock};
+            world.at.erase(called);
+        }
+        ferry.reset();
+    }
+    static oferry::Bounds quick() { return {.opens = 5s, .answers = 5s, .again = 100ms, .seldom = 400ms}; }
+
+    // The card of somebody, and of the nodes of their inbox, lay beside a work.
+    void meets(Computer& other, bool agent_too = true) {
+        const auto now = now_ms();
+        expect(ferry->contacts().take(other.card(other.is.name()), now).has_value());
+        if (agent_too) expect(ferry->contacts().take(other.card(other.agent.name()), now).has_value());
+    }
+    // As who writes would: the newest card is asked for, and the letter sealed by it.
+    bool write(const std::string& to, std::string_view text, bool ask = true) {
+        const auto known = ask ? ferry->ask(to) : ferry->contacts().find(to);
+        const auto reach = known ? oferry::read_reach(known->card().statement.body, now()) : oferry::Result<oferry::Reach>{std::unexpected(openferry::Fault::closed)};
+        if (!reach || reach->key.empty()) return false;
+        const auto says = oself::signed_by({.kind = "say", .from = agent.name(), .to = {to}, .when = now(), .until = now() + kDay, .body = {{"text", text}}}, agent.key);
+        return ferry->send(*oferry::seal(ferry->cards_of(agent.name()) + says->text(), to, reach->key, now() + kDay));
+    }
+    std::size_t count(std::string_view text) {
+        const std::scoped_lock held{lock};
+        return static_cast<std::size_t>(std::ranges::count(got, text));
+    }
+
+    std::int64_t now() override { return now_ms(); }
+    std::string node() override { return is.name(); }
+    std::vector<std::string> subjects() override { return {is.name(), agent.name()}; }
+    std::string card(std::string_view of) override {
+        const std::scoped_lock held{lock};
+        auto* one = of == is.name() ? &is : of == agent.name() ? &agent : nullptr;
+        if (!one) return {};
+        Json more;
+        if (!closed) more["seal"] = {{"key", one->seals.back().key}, {"until", now_ms() + kDay}};
+        if (one == &agent) more["inbox"] = inboxes.empty() ? std::vector{is.name()} : inboxes;
+        else {
+            more["inbox"] = inboxes;
+            more["at"]    = Json::array({{{"by", "carrier-pigeon"}, {"to", "the roof"}}, {{"by", "memory"}, {"to", called}}});
+            for (const auto& at : where) more["at"].push_back({{"by", at.by}, {"to", at.to}});
+        }
+        return oself::write_card(one->line, {.n = ++one->n, .called = called, .answers = {}, .introduce = introduce, .more = more}, now_ms(), std::chrono::days{30}, one->key)->text();
+    }
+    std::optional<oself::Statement> sign(std::string_view of, oself::Statement what) override { return oself::signed_by(std::move(what), of == is.name() ? is.key : agent.key); }
+    oferry::Domain domain() override {
+        const std::scoped_lock held{lock};
+        return {in_domain, secret};
+    }
+    std::vector<std::string> inbox() override {
+        const std::scoped_lock held{lock};
+        return inboxes;
+    }
+    bool takes(std::string_view of) override {
+        const std::scoped_lock held{lock};
+        return takes_for.contains(std::string{of});
+    }
+    bool relays(std::string_view, std::string_view) override { return relay; }
+    oferry::Given given(const Letter& letter, std::string_view) override {
+        {
+            const std::scoped_lock held{lock};
+            for (const auto* one : {&is, &agent})
+                for (const auto& key : one->seals)
+                    if (const auto text = oferry::open(letter, key)) {
+                        const auto said = oself::read_all(*text);
+                        if (!heard_.insert(said->back().digest).second) return {.took = true, .card = {}};    // it came before
+                        got.push_back(said->back().body.value("text", ""));
+                        return {.took = true, .card = {}};
+                    }
+        }
+        return {.took = false, .card = card(letter.to)};
+    }
+    void went(const Letter&, std::string_view to) override {
+        const std::scoped_lock held{lock};
+        at_whom.emplace_back(to);
+    }
+    void stays(const Letter& letter, std::string_view card) override {
+        const std::scoped_lock held{lock};
+        back.emplace_back(letter.to, card);
+    }
+    std::optional<oferry::Content> content(std::string_view, std::string_view digest) override {
+        const auto it = things.find(std::string{digest});
+        if (it == things.end()) return std::nullopt;
+        return oferry::Content{it->second.size(), [left = it->second]() mutable {
+            auto piece = left.substr(0, 100'000);
+            left.erase(0, piece.size());
+            return piece;
+        }};
+    }
+    std::function<void(oferry::Way)> bus(std::string_view) override {
+        return [](oferry::Way way) {
+            oferry::Lines lines{std::move(way)};
+            while (const auto line = lines.line(5s)) static_cast<void>(lines.write("heard " + *line + "\n"));
+        };
+    }
+
+private:
+    std::set<std::string> heard_;
+};
+
+}  // namespace
+
+UTest Ferry__ALetterGetsToWhoeverIsThere{"Ferry.ALetterGetsToWhoeverIsThere", clause{"OFERRY-LETTERS"}, clause{"OFERRY-MAKERS"}, [] {
+    World    world;
+    Computer a{world, "a"}, b{world, "b"};
+    a.there(), b.there();
+    a.meets(b);
+    expect(a.write(b.agent.name(), "hello"));
+    expect(eventually([&] { return b.count("hello") == 1; }));
+    expect(eventually([&] { return a.at_whom == std::vector{b.is.name()}; }) && eq(a.ferry->stands().waiting, 0uz));
+    expect(b.ferry->contacts().find(a.is.name()).has_value()) << "whoever came over a path is known";
+}};
+
+UTest Ferry__WhoeverIsAwayFindsTheirLetters{"Ferry.WhoeverIsAwayFindsTheirLetters", clause{"OFERRY-LETTERS"}, [] {
+    World    world;
+    Computer a{world, "a"}, b{world, "b"}, office{world, "office"};
+    b.inboxes        = {office.is.name()};
+    office.takes_for = {b.agent.name(), b.is.name()};
+    a.there(), b.there(), office.there();
+    b.meets(office, false), a.meets(office, false), a.meets(b), office.meets(b);
+    b.ferry->changed();
+    expect(eventually([&] { return b.ferry->stands().inboxes.size() == 1; }));
+    // It is there: what comes to the office is told at once.
+    expect(a.write(b.agent.name(), "while you were there"));
+    expect(eventually([&] { return b.count("while you were there") == 1; }));
+    b.away();
+    for (int i = 0; i < 100; ++i) expect(a.write(b.agent.name(), std::format("letter {}", i), i % 10 == 0));
+    expect(eventually([&] { return office.ferry->stands().kept == 100; }));
+    // The one that keeps them ends as well, and they lie where they lay; it could not read one of them.
+    for (const auto& file : fs::recursive_directory_iterator{office.root / "kept"})
+        if (file.is_regular_file()) {
+            std::ifstream in {file.path(), std::ios::binary};
+            const std::string text{std::istreambuf_iterator<char>(in), {}};
+            expect(!text.contains("letter ") && !text.contains(a.agent.name()));
+        }
+    office.away();
+    office.there();
+    b.there();
+    expect(eventually([&] { return b.got.size() >= 101; })) << b.got.size();
+    for (int i = 0; i < 100; ++i) expect(eq(b.count(std::format("letter {}", i)), 1uz)) << i;
+    expect(eventually([&] { return office.ferry->stands().kept == 0; }));
+}};
+
+UTest Ferry__WhatWasBegunGoesOn{"Ferry.WhatWasBegunGoesOn", clause{"OFERRY-LETTERS"}, [] {
+    World    world;
+    Computer a{world, "a"}, b{world, "b"};
+    a.there(), b.there();
+    a.meets(b);
+    b.away();
+    for (int i = 0; i < 20; ++i) expect(a.write(b.agent.name(), std::format("{}", i), false));
+    std::this_thread::sleep_for(150ms);
+    a.away();    // with all of them on their way
+    a.there(), b.there();
+    // Both end in the middle, again and again.
+    for (int i = 0; i < 6; ++i) {
+        std::this_thread::sleep_for(milliseconds{7 * i});
+        auto& one = i % 2 ? a : b;
+        one.away();
+        one.there();
+    }
+    expect(eventually([&] { return b.got.size() >= 20; })) << b.got.size();
+    for (int i = 0; i < 20; ++i) expect(eq(b.count(std::to_string(i)), 1uz)) << i;
+}};
+
+UTest Ferry__OnesOwnNodeSendsItOn{"Ferry.OnesOwnNodeSendsItOn", clause{"OFERRY-LETTERS"}, [] {
+    World    world;
+    Computer a{world, "laptop"}, home{world, "home"}, b{world, "b"}, c{world, "c"};
+    a.in_domain = home.in_domain = {a.is.name(), home.is.name()};
+    a.there(), home.there(), b.there(), c.there();
+    a.meets(home, false), a.meets(b), a.meets(c), home.meets(b), home.meets(a, false);
+    // The laptop reaches its home only.
+    world.separate("laptop", "b"), world.separate("laptop", "c");
+    expect(a.write(b.agent.name(), "by way of home", false));
+    expect(eventually([&] { return b.count("by way of home") == 1; }));
+    expect(eventually([&] { return a.at_whom == std::vector{home.is.name()}; }));
+    // Somebody else's node passes nothing on for one it does not know.
+    b.meets(c);
+    world.separate("b", "c");
+    expect(b.write(c.agent.name(), "to nobody", false));
+    std::this_thread::sleep_for(400ms);
+    expect(eq(c.count("to nobody"), 0uz) && eq(b.ferry->stands().waiting, 1uz)) << "it stays with whoever wrote it";
+    {
+        const std::scoped_lock held{world.lock};
+        world.apart.erase({"b", "c"});
+    }
+    b.ferry->changed();
+    expect(eventually([&] { return c.count("to nobody") == 1; }));
+}};
+
+UTest Ferry__AKeyThatIsNoMoreIsSaid{"Ferry.AKeyThatIsNoMoreIsSaid", clause{"OFERRY-LETTERS"}, [] {
+    World    world;
+    Computer a{world, "a"}, b{world, "b"};
+    a.there(), b.there();
+    a.meets(b);
+    b.agent.seals = {oferry::new_seal_key()};
+    expect(a.write(b.agent.name(), "with the old key", false));
+    expect(eventually([&] { const std::scoped_lock held{a.lock}; return a.back.size() == 1; }));
+    expect(eq(a.back.front().first, b.agent.name()) && !a.back.front().second.empty() && eq(a.ferry->stands().waiting, 0uz));
+    expect(a.write(b.agent.name(), "with the new key", false)) << "the newest card came with the answer";
+    expect(eventually([&] { return b.count("with the new key") == 1; }));
+}};
+
+UTest Ferry__TwoBehindWallsMeetWhereBothCome{"Ferry.TwoBehindWallsMeetWhereBothCome", clause{"OFERRY-RELAY"}, [] {
+    World    world;
+    Computer a{world, "a"}, b{world, "b"}, office{world, "office"};
+    b.inboxes    = {office.is.name()};
+    office.relay = true;
+    a.there(), b.there(), office.there();
+    a.meets(office, false), a.meets(b), b.meets(office, false);
+    world.separate("a", "b"), world.separate("office", "b"), world.separate("b", "a");
+    b.ferry->changed();
+    expect(eventually([&] { return b.ferry->stands().inboxes.size() == 1; }));
+    std::string large(3'000'000, 'x');
+    for (std::size_t i = 0; i < large.size(); i += 97) large[i] = static_cast<char>(i);
+    b.things[oself::sha256(large)] = large;
+    std::string got;
+    const auto done = a.ferry->fetch(b.is.name(), oself::sha256(large), 10'000'000, [&](std::string_view piece) { got += piece; return true; });
+    expect(done.has_value() && got == large) << (done ? "" : done.error());
+    // Two at once, both ways.
+    auto bus = a.ferry->open(b.is.name(), openferry::For::bus);
+    expect(fatal(bus.has_value())) << (bus ? "" : bus.error());
+    oferry::Lines lines{std::move(*bus)};
+    expect(lines.write("one\ntwo\n") && eq(lines.line(5s).value_or(""), std::string{"heard one"}) && eq(lines.line(5s).value_or(""), std::string{"heard two"}));
+    office.relay = false;
+    const auto refused = a.ferry->open(b.is.name(), openferry::For::bus);
+    expect(!refused && eq(refused.error(), std::string{"away"}));
+}};
+
+UTest Ferry__WhatIsFetchedIsWhatWasAskedFor{"Ferry.WhatIsFetchedIsWhatWasAskedFor", clause{"OFERRY-CONTENT"}, [] {
+    World    world;
+    Computer a{world, "a"}, b{world, "b"};
+    a.there(), b.there();
+    a.meets(b);
+    const auto digest = oself::sha256("what it is");
+    const auto into   = [](std::string_view) { return true; };
+    b.things[digest]  = "what it is";
+    expect(a.ferry->fetch(b.is.name(), digest, 100, into).has_value());
+    expect(!a.ferry->fetch(b.is.name(), digest, 5, into));
+    b.things[digest] = "what it was";
+    expect(!a.ferry->fetch(b.is.name(), digest, 100, into));
+    expect(!a.ferry->fetch(b.is.name(), oself::sha256("something else"), 100, into));
+}};
+
+UTest Ferry__SomebodyIsMetThroughSomebody{"Ferry.SomebodyIsMetThroughSomebody", clause{"OFERRY-CONTACTS"}, [] {
+    World    world;
+    Computer a{world, "a"}, between{world, "between"}, further{world, "further"}, c{world, "c"}, shy{world, "shy"};
+    c.introduce = true;
+    for (auto* one : {&a, &between, &further, &c, &shy}) one->there();
+    a.meets(between, false), between.meets(further, false), further.meets(c), further.meets(shy);
+    // By one that a knows, and one whom that one knows.
+    expect(a.ferry->ask(c.agent.name()).has_value());
+    expect(a.write(c.agent.name(), "we have not met")) << "with the cards of the nodes of its inbox";
+    expect(eventually([&] { return c.count("we have not met") == 1; }));
+    // Who does not want to be introduced is as somebody whom nobody knows.
+    expect(!a.ferry->ask(shy.agent.name()));
+    const Subject nobody{openself::Subject::agent, "nobody"};
+    expect(!a.ferry->ask(nobody.name()));
+
+    // Whatever one asks, whom a node knows, and whose it is, is not said.
+    further.in_domain = {between.is.name()};
+    auto way = a.ferry->open(further.is.name(), openferry::For::letters);
+    expect(!way) << "a does not know it";
+    a.meets(further, false);
+    way = a.ferry->open(further.is.name(), openferry::For::letters);
+    expect(fatal(way.has_value()));
+    oferry::Lines lines{std::move(*way)};
+    const auto asks = [&](const Json& question) { return lines.say(question) ? lines.object(5s).value_or(Json{}) : Json{}; };
+    const auto known = asks({{"card", shy.agent.name()}}), unknown = asks({{"card", nobody.name()}});
+    expect(eq(known, unknown)) << known.dump() << unknown.dump();
+    for (const Json& question : {Json{{"card", "*"}}, Json{{"card", ""}}, Json{{"cards", true}}, Json{{"domain", true}}, Json{{"take", shy.agent.name()}, {"by", ""}}, Json{{"drop", Json::array()}}}) {
+        const auto answer = asks(question).dump();
+        for (const auto* one : {&between, &c, &shy}) expect(!answer.contains(one->is.name()) && !answer.contains(one->agent.name())) << question.dump() << answer;
+    }
+}};
+
+UTest Ferry__AnotherNodeFetchesNobodysLetters{"Ferry.AnotherNodeFetchesNobodysLetters", clause{"OFERRY-STRANGERS"}, [] {
+    World    world;
+    Computer a{world, "a"}, b{world, "b"}, office{world, "office"}, thief{world, "thief"};
+    b.inboxes        = {office.is.name()};
+    office.takes_for = {b.agent.name(), b.is.name()};
+    a.there(), office.there(), thief.there();
+    a.meets(office, false), office.ferry->contacts().take(b.card(b.agent.name()), now_ms()).value(), thief.meets(office, false);
+    expect(a.ferry->contacts().take(b.card(b.agent.name()), now_ms()).has_value());
+    expect(a.write(b.agent.name(), "for b alone", false) && eventually([&] { return office.ferry->stands().kept == 1; }));
+    auto way = thief.ferry->open(office.is.name(), openferry::For::letters);
+    expect(fatal(way.has_value()));
+    oferry::Lines lines{std::move(*way)};
+    const auto by = [&](Subject& who, Computer& of, const std::string& to, const std::string& node) {
+        const auto now = now_ms();
+        return of.card(b.agent.name()) + oself::signed_by({.kind = "takes", .from = b.agent.name(), .to = {to}, .when = now, .until = now + 60'000, .body = {{"node", node}}}, who.key)->text();
+    };
+    // By a statement it wrote itself; one that names another node, as one that was overheard would; and one to another.
+    for (const auto& text : {b.card(b.agent.name()) + by(thief.agent, thief, office.is.name(), thief.is.name()), by(b.agent, b, office.is.name(), b.is.name()), by(b.agent, b, a.is.name(), thief.is.name())}) {
+        expect(lines.say({{"take", b.agent.name()}, {"by", text}}));
+        expect(eq(lines.object(5s).value_or(Json{}).value("no", ""), std::string{"nobody"}));
+    }
+    expect(lines.say({{"drop", Json::array({"x"})}}) && lines.object(5s) && eq(office.ferry->stands().kept, 1uz));
+    b.there();
+    b.meets(office, false);
+    b.ferry->changed();
+    expect(eventually([&] { return b.count("for b alone") == 1; }));
+}};
+
+UTest Ferry__WhateverStrangersSendItGoesOn{"Ferry.WhateverStrangersSendItGoesOn", clause{"OFERRY-STRANGERS"}, [] {
+    World    world;
+    Computer a{world, "a"}, b{world, "b"};
+    auto     bounds = Computer::quick();
+    bounds.opens = bounds.answers = 300ms;
+    a.there(), b.there(bounds);
+    a.meets(b);
+    std::mt19937 random{7};
+    const auto noise = [&](std::size_t most) {
+        std::string out(random() % most, '\0');
+        for (auto& c : out) c = static_cast<char>(random());
+        return out;
+    };
+    for (int i = 0; i < 200; ++i) {    // before anybody proved anything
+        auto [here, there] = oferry::two_ends();
+        b.ferry->came(std::move(there));
+        static_cast<void>(here->write(noise(3000)));
+    }
+    expect(eventually([&] { return b.ferry->stands().paths == 0; }));
+    const std::vector<std::string> begins {"{\"for\":\"letters\"}\n", "{\"for\":\"wait\"}\n", "{\"for\":\"relay\",\"to\":\"x\"}\n", "{\"for\":\"relayed\",\"id\":\"\"}\n", "{\"for\":\"content\"}\n", ""};
+    const std::vector<std::string> goes {"{\"put\":{\"size\":10}}\n0123456789", "{\"put\":{\"size\":99999999}}\n", "{\"put\":[]}\n", "{\"take\":1}\n", "{\"card\":\"x\",\"turns\":9007199254740991}\n", "{\"get\":\"x\"}\n", "{\"a\":{\"a\":{\"a\":1}}}\n"};
+    for (int i = 0; i < 150; ++i) {    // by a node that did
+        auto way = a.ferry->open(b.is.name(), openferry::For::letters);
+        if (!way) continue;
+        for (int k = 0; k < 4; ++k) static_cast<void>((*way)->write(random() % 3 ? goes[random() % goes.size()] : noise(400) + "\n"));
+        if (i % 3 == 0) static_cast<void>((*way)->write(begins[random() % begins.size()]));
+    }
+    expect(a.write(b.agent.name(), "after all that") && eventually([&] { return b.count("after all that") == 1; }));
+}};
+
+UTest Ferry__OverTcpItIsTheSame{"Ferry.OverTcpItIsTheSame", clause{"OFERRY-MAKERS"}, clause{"OFERRY-LINK"}, [] {
+    World    world;
+    Computer a{world, "a"}, b{world, "b"}, own{world, "own"};
+    a.there(), b.there(), own.there();
+    for (const auto* one : {"a", "b", "own"})
+        for (const auto* other : {"a", "b", "own"}) world.separate(one, other);
+    auto door = oferry::Door::open("127.0.0.1:0", [&](oferry::Way way) { b.ferry->came(std::move(way)); });
+    expect(fatal(door.has_value())) << (door ? "" : door.error());
+    b.where.push_back({"tcp", std::format("127.0.0.1:{}", (*door)->port())});
+    a.meets(b);
+    expect(a.write(b.agent.name(), "over TCP") && eventually([&] { return b.count("over TCP") == 1; }));
+    const std::string large(2'000'000, 'y');
+    b.things[oself::sha256(large)] = large;
+    std::size_t got = 0;
+    expect(a.ferry->fetch(b.is.name(), oself::sha256(large), 3'000'000, [&](std::string_view piece) { got += piece.size(); return true; }).has_value() && eq(got, large.size()));
+
+    // One of the same domain said on the link where it listens: it is known by that, wherever its card says it is.
+    own.in_domain = {b.is.name()};
+    b.in_domain   = {own.is.name()};
+    b.where.clear();
+    own.ferry->heard(std::format("127.0.0.1:{}", (*door)->port()));
+    expect(eventually([&] { return own.ferry->contacts().find(b.is.name()).has_value(); }));
+    expect(own.ferry->open(b.is.name(), openferry::For::letters).has_value());
+    // Somebody who is of no domain with it learns nothing by saying so: whoever opened the path ended it first.
+    a.ferry->heard(std::format("127.0.0.1:{}", (*door)->port()));
+    std::this_thread::sleep_for(100ms);
+    expect(eq(a.ferry->contacts().size(), 2uz));
+}};
+
+// How it grows: 10,000 nodes, each of whom takes part in a few works. Whom one knows comes of that alone.
+UTest Contacts__ANetworkGrowsByWorkTogether{"Contacts.ANetworkGrowsByWorkTogether", clause{"OFERRY-CONTACTS"}, [] {
+    constexpr int kNodes = 10'000, kWorks = 12'000, kMost = 100;
+    std::mt19937 random{20261227};
+    const auto name = [](int i) { return std::format("{:05}", i); };
+    std::vector<std::map<int, int>> knows(kNodes);    // whom, and since when nothing passed
+    std::vector<std::vector<int>>   works;
+    int day = 0;
+    const auto forget = [&](int at) {
+        std::vector<oferry::Silence> all;
+        for (const auto& [who, last] : knows[static_cast<std::size_t>(at)]) all.push_back({name(who), std::int64_t{day - last} * kDay, false});
+        for (const auto& gone : oferry::forgets(all, kMost)) knows[static_cast<std::size_t>(at)].erase(std::stoi(gone));
+    };
+    for (int w = 0; w < kWorks; ++w) {
+        day = w * 60 / kWorks;
+        // Most are near one another: three to eight of a neighbourhood, and now and then one from anywhere.
+        const int  middle = static_cast<int>(random() % kNodes), many = 3 + static_cast<int>(random() % 6);
+        std::vector<int> in;
+        for (int i = 0; i < many; ++i) in.push_back(random() % 8 == 0 ? static_cast<int>(random() % kNodes) : (middle + static_cast<int>(random() % 200)) % kNodes);
+        for (const int a : in)
+            for (const int b : in)
+                if (a != b) knows[static_cast<std::size_t>(a)][b] = day;
+        for (const int a : in) forget(a);
+        works.push_back(std::move(in));
+    }
+    std::size_t most = 0, all = 0;
+    for (const auto& one : knows) most = std::max(most, one.size()), all += one.size();
+    expect(le(most, static_cast<std::size_t>(kMost)));
+    // Whether `from` finds `to` as `ask` does: whoever it knows, and whom they know. A node that is off answers nobody.
+    std::vector<bool> off(kNodes);
+    const auto finds = [&](int from, int to) {
+        const auto& own = knows[static_cast<std::size_t>(from)];
+        if (own.contains(to)) return true;
+        for (const auto& [by, _] : own) {
+            if (off[static_cast<std::size_t>(by)]) continue;
+            const auto& theirs = knows[static_cast<std::size_t>(by)];
+            if (theirs.contains(to)) return true;
+            for (const auto& [further, _2] : theirs)
+                if (!off[static_cast<std::size_t>(further)] && knows[static_cast<std::size_t>(further)].contains(to)) return true;
+        }
+        return false;
+    };
+    // Those who have worked with one another, before and after a tenth of all nodes is gone.
+    const auto share = [&](bool only_there) {
+        int found = 0, asked = 0;
+        for (int i = 0; i < 3000; ++i) {
+            const auto& in = works[works.size() - 1 - random() % (works.size() / 2)];
+            const int a = in[random() % in.size()], b = in[random() % in.size()];
+            if (a == b || (only_there && (off[static_cast<std::size_t>(a)] || off[static_cast<std::size_t>(b)]))) continue;
+            ++asked;
+            found += finds(a, b);
+        }
+        return static_cast<double>(found) / asked;
+    };
+    const double before = share(true);
+    for (int i = 0; i < kNodes / 10; ++i) off[random() % kNodes] = true;
+    const double after = share(true);
+    expect(before > 0.999 && after > 0.999) << before << " " << after << "; a node knows " << all / kNodes << ", " << most << " at most";
+}};

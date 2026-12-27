@@ -1,0 +1,281 @@
+// oferry against openferry: its vectors, and what is said on a path, in a letter and on a link.
+import std;
+import luban.oferry;
+import openferry.conformance;
+import mcpplibs.mtest;
+
+using namespace mcpplibs::mtest;
+namespace oferry = luban::oferry;
+namespace oself  = luban::oself;
+using oferry::milliseconds;
+using namespace std::chrono_literals;
+
+namespace {
+
+class Oferry final : public openferry::conformance::Implementation {
+public:
+    template <class T>
+    using Result = openferry::conformance::Result<T>;
+    using Names  = openferry::conformance::Names;
+
+    Result<std::string> letter(std::string_view line, std::int64_t now) override {
+        return oferry::read_letter(line, now).transform([](const auto& is) { return is.to; });
+    }
+    Result<openferry::conformance::Reach> card(std::string_view body, std::int64_t now) override {
+        return oferry::read_reach(oself::read_object(body), now).transform([](const auto& is) {
+            openferry::conformance::Reach out {.key = is.key, .inbox = is.inbox, .at = {}};
+            for (const auto& at : is.at)
+                if (at.by == "tcp") out.at.push_back(at.to);
+            return out;
+        });
+    }
+    // The statement is good: only what it says is read here.
+    Result<std::string> path(std::string_view line, std::string_view key, std::int64_t now) override {
+        const auto is = oself::read_object(line);
+        oself::Statement said {.kind = is.value("kind", ""), .from = is.value("from", ""), .when = is.value("when", std::int64_t{0}), .until = oself::number_in(is, "until"), .body = is.at("body")};
+        return oferry::proves(said, key, now);
+    }
+    Names way(const openferry::conformance::Way& of) override { return oferry::way(of.self, of.home, of.inbox, of.own); }
+    Names forgets(std::span<const openferry::conformance::Known> known, std::size_t most) override {
+        std::vector<oferry::Silence> all;
+        for (const auto& one : known) all.push_back({one.name, one.silent, one.keeps});
+        return oferry::forgets(all, most);
+    }
+    std::string says(std::span<const unsigned char, 32> secret, std::uint16_t port, std::span<const unsigned char, 8> random) override { return oferry::says(bytes(secret), port, random); }
+    std::optional<std::uint16_t> hears(std::span<const unsigned char, 32> secret, std::string_view datagram) override { return oferry::hears(bytes(secret), datagram); }
+
+private:
+    static oself::Bytes32 bytes(std::span<const unsigned char, 32> of) {
+        oself::Bytes32 out {};
+        std::ranges::copy(of, out.begin());
+        return out;
+    }
+};
+
+oself::Bytes32 seed(std::string_view name) { return *oself::bytes32(oself::sha256(name)); }
+
+constexpr std::int64_t kNow = 1'790'000'000'000, kDay = 86'400'000;
+
+struct Node {
+    oself::Signer  key;
+    oself::KeyLine line;
+    std::string    card;
+    oferry::Proof  proof;
+
+    explicit Node(std::string_view name, openself::Subject subject = openself::Subject::node)
+        : key(oself::signer(seed(name))), line(*oself::begin(subject, key, oself::hex(seed("next")), kNow)),
+          card(oself::write_card(line, {.n = 1, .called = std::string{name}, .answers = {}, .introduce = false, .more = oself::Json::object()}, kNow, std::chrono::days{30}, key)->text()),
+          proof(line.name(), [this] { return card; }, [this](oself::Statement s) { return oself::signed_by(std::move(s), key); }) {}
+    const std::string& name() const { return line.name(); }
+};
+
+struct Two {
+    std::expected<std::unique_ptr<oferry::Path>, std::string> one, other;
+};
+Two between(Node& a, Node& b, std::string_view meant, oferry::Way over_a, oferry::Way over_b, std::int64_t now = kNow) {
+    Two out {std::unexpected(""), std::unexpected("")};
+    std::jthread answers{[&] { out.other = oferry::answer_path(std::move(over_b), b.proof, now, 5s); }};
+    out.one = oferry::open_path(std::move(over_a), a.proof, [&](const oself::Card& is) { return is.name() == meant; }, now, 5s);
+    return out;
+}
+
+// A way on which something is done to what is written.
+class Changes final : public oferry::Stream {
+public:
+    Changes(oferry::Way of, std::function<void(std::string&)> does) : of_(std::move(of)), does_(std::move(does)) {}
+    std::optional<std::size_t> read(std::span<char> into, milliseconds most) override { return of_->read(into, most); }
+    bool write(std::string_view bytes) override {
+        std::string is{bytes};
+        does_(is);
+        return of_->write(is);
+    }
+    void end() override { of_->end(); }
+
+private:
+    oferry::Way                       of_;
+    std::function<void(std::string&)> does_;
+};
+
+std::string all_of(oferry::Stream& from, std::size_t n) {
+    std::string       out;
+    std::vector<char> piece(1000);
+    while (out.size() < n) {
+        const auto got = from.read(piece, 5s);
+        if (!got || *got == 0) break;
+        out.append(piece.data(), *got);
+    }
+    return out;
+}
+
+}  // namespace
+
+UTest Oferry__HoldsTheVectors{"Oferry.HoldsTheVectors", clause{"OFERRY-CONFORMANCE"}, [] {
+    Oferry     it;
+    const auto report = openferry::conformance::check(it);
+    expect(report.ok()) << (report.failed | std::views::join_with('\n') | std::ranges::to<std::string>());
+    expect(report.held > 100);
+}};
+
+UTest Path__IsBetweenTwoThatProvedTheirNames{"Path.IsBetweenTwoThatProvedTheirNames", clause{"OFERRY-PATH"}, [] {
+    Node a{"a"}, b{"b"}, c{"c"}, someone{"someone", openself::Subject::agent};
+    {
+        auto [x, y] = oferry::two_ends();
+        auto [one, other] = between(a, b, b.name(), std::move(x), std::move(y));
+        expect(fatal(one.has_value() && other.has_value())) << (one ? "" : one.error()) << (other ? "" : other.error());
+        expect(eq((*one)->name(), b.name()) && eq((*other)->name(), a.name()));
+        // More than one message of Noise holds, both ways at once.
+        std::string large;
+        for (int i = 0; large.size() < 300'000; ++i) large += std::format("{} ", i);
+        std::jthread there{[&] { (*one)->write(large); }}, back{[&] { (*other)->write(large); }};
+        std::string  got;
+        std::jthread reads{[&] { got = all_of(**one, large.size()); }};
+        expect(all_of(**other, large.size()) == large);
+        reads.join();
+        expect(got == large);
+        std::array<char, 8> piece;
+        expect(!(*one)->read(piece, 20ms));    // nothing comes: it is late, and has not ended
+        (*other)->end();
+        expect(eq((*one)->read(piece, 5s).value_or(9), 0uz));
+    }
+    {   // It is another than the one that was meant: it is not told who wanted it.
+        auto [x, y] = oferry::two_ends();
+        std::string said;
+        auto [one, other] = between(a, b, c.name(), std::make_unique<Changes>(std::move(x), [&](std::string& bytes) { said += bytes; }), std::move(y));
+        expect(!one && eq(one.error(), std::string{"it is another node"}) && !other);
+        expect(eq(said.size(), 34uz)) << "the first message, a key that is of nobody";
+    }
+    {   // One that shows another's card has not its key.
+        auto [x, y] = oferry::two_ends();
+        c.card = b.card;
+        auto [one, other] = between(a, c, b.name(), std::move(x), std::move(y));
+        expect(!one) << "the statement is signed by c";
+    }
+    {   // Only a node is at the end of a path; and nobody has one with itself.
+        auto [x, y] = oferry::two_ends();
+        expect(!between(a, someone, someone.name(), std::move(x), std::move(y)).one);
+        auto [v, w] = oferry::two_ends();
+        expect(!between(a, a, a.name(), std::move(v), std::move(w)).one);
+    }
+}};
+
+UTest Path__WhatIsChangedOnItIsNotRead{"Path.WhatIsChangedOnItIsNotRead", clause{"OFERRY-PATH"}, [] {
+    // Any byte of what one side writes, in the handshake or after it.
+    std::mt19937 random{20261227};
+    int          refused = 0;
+    for (int round = 0; round < 60; ++round) {
+        Node a{"a"}, b{"b"};
+        auto [x, y] = oferry::two_ends();
+        std::size_t at = random() % 2600, before = 0;
+        auto [one, other] = between(a, b, b.name(), std::make_unique<Changes>(std::move(x), [&](std::string& bytes) {
+            if (at >= before && at < before + bytes.size()) bytes[at - before] = static_cast<char>(bytes[at - before] ^ (1 << (random() % 8)));
+            before += bytes.size();
+        }), std::move(y));
+        if (!one || !other) { ++refused; continue; }
+        const std::string text(2000, 'x');
+        static_cast<void>((*one)->write(text));
+        (*one)->end();
+        const auto got = all_of(**other, text.size());
+        expect(got.empty() || got == text) << round << ": what is read is what was written";
+    }
+    expect(refused > 5 && refused < 60) << refused;
+}};
+
+UTest Letters__OnlyItsReceiverOpensOne{"Letters.OnlyItsReceiverOpensOne", clause{"OFERRY-LETTERS"}, [] {
+    const Node a{"a"};
+    const auto key = oferry::new_seal_key(), other = oferry::new_seal_key();
+    const auto sealed = oferry::seal("what a says", a.name(), key.key, kNow + kDay);
+    expect(fatal(sealed.has_value()));
+    expect(!sealed->bytes.contains("what a says"));
+    expect(eq(oferry::open(*sealed, key), std::optional<std::string>{"what a says"}));
+    expect(!oferry::open(*sealed, other));
+    auto changed = *sealed;
+    changed.bytes.back() ^= 1;
+    expect(!oferry::open(changed, key));
+    const auto read = oferry::read_letter(sealed->line().dump(), kNow);
+    expect(read && eq(read->to, a.name()) && eq(read->size, sealed->bytes.size()));
+    expect(!oferry::seal(std::string(openferry::largest, 'x'), a.name(), key.key, kNow + kDay)) << "with the seal it is longer than one may be";
+}};
+
+UTest Letters__ThoseThatWaitAreKeptInTheirOrder{"Letters.ThoseThatWaitAreKeptInTheirOrder", clause{"OFERRY-LETTERS"}, clause{"OFERRY-STRANGERS"}, [] {
+    const auto root = std::filesystem::temp_directory_path() / std::format("oferry-post-{:x}", std::random_device{}());
+    const Node a{"a"}, b{"b"};
+    const auto key    = oferry::new_seal_key();
+    const auto letter = [&](const Node& to, std::string_view text, std::int64_t until = kNow + kDay) { return *oferry::seal(text, to.name(), key.key, until); };
+    {
+        oferry::Post post{root, 10, 1 << 20};
+        for (int i = 0; i < 4; ++i) expect(post.put(letter(a, std::format("a {}", i)), "neighbour", kNow + i) == oferry::Post::Took::anew);
+        const auto twice = letter(b, "b");
+        expect(post.put(twice, "neighbour", kNow) == oferry::Post::Took::anew && post.put(twice, "another", kNow) == oferry::Post::Took::again);
+        // Somebody who brings a thousand has the room that is left, and takes nothing from those who bring few.
+        int full = 0;
+        for (int i = 0; i < 1000; ++i) full += post.put(letter(b, std::format("more {}", i)), "loud", kNow) == oferry::Post::Took::full;
+        expect(eq(post.size(), 10uz) && eq(full, 995) && eq(post.to(a.name(), 64, kNow).size(), 4uz));
+    }
+    {   // As it lies on the disk.
+        std::ofstream{root / a.name() / "half.new"} << "{\"v\":";
+        oferry::Post post{root, 10, 1 << 20};
+        const auto   kept = post.to(a.name(), 64, kNow);
+        expect(fatal(eq(kept.size(), 4uz)));
+        for (int i = 0; i < 4; ++i) expect(eq(oferry::open(kept[static_cast<std::size_t>(i)], key).value_or(""), std::format("a {}", i)));
+        for (const auto& one : kept) post.drop(a.name(), one.digest());
+        expect(post.to(a.name(), 64, kNow).empty() && !std::filesystem::exists(root / a.name()));
+        expect(eq(post.forget_old(kNow + 2 * kDay).size(), 6uz) && eq(post.size(), 0uz));
+    }
+    std::filesystem::remove_all(root);
+}};
+
+UTest Contacts__AreBoundedAndForgotten{"Contacts.AreBoundedAndForgotten", clause{"OFERRY-CONTACTS"}, clause{"OFERRY-STRANGERS"}, [] {
+    const auto root = std::filesystem::temp_directory_path() / std::format("oferry-contacts-{:x}", std::random_device{}());
+    const Node friend_{"friend"}, own{"own"}, silent{"silent"};
+    {
+        oferry::Contacts contacts{root, 20, 5};
+        for (const auto* one : {&friend_, &own, &silent}) expect(contacts.take(one->card, kNow).has_value());
+        contacts.keep(own.name(), true);
+        // One neighbour gives a hundred cards nobody asked for.
+        for (int i = 0; i < 100; ++i) static_cast<void>(contacts.take(Node{std::format("given {}", i)}.card, kNow, "a neighbour"));
+        expect(eq(contacts.size(), 8uz) && contacts.find(friend_.name()) && contacts.find(silent.name()));
+        // A hundred that one met oneself: those that were silent longest go, and not one of one's own.
+        expect(contacts.lived(std::chrono::days{1}).empty());
+        contacts.passed(friend_.name());
+        for (int i = 0; i < 19; ++i) expect(contacts.take(Node{std::format("met {}", i)}.card, kNow).has_value());
+        expect(eq(contacts.size(), 20uz) && contacts.find(own.name()) && !contacts.find(silent.name()));
+    }
+    {   // The node was away for a year: nothing was forgotten in that time.
+        oferry::Contacts contacts{root, 100, 5};
+        expect(contacts.find(friend_.name()) && contacts.find(own.name()));
+        static_cast<void>(contacts.lived(std::chrono::days{60}));
+        contacts.passed(friend_.name());
+        static_cast<void>(contacts.lived(std::chrono::days{60}));
+        expect(eq(contacts.size(), 2uz) && contacts.find(friend_.name()) && contacts.find(own.name())) << "120 days, and 60 since something passed";
+        // Forgotten, and met again by a card that lay beside a work.
+        static_cast<void>(contacts.lived(std::chrono::days{60}));
+        expect(!contacts.find(friend_.name()) && contacts.take(friend_.card, kNow).has_value() && contacts.find(friend_.name()));
+    }
+    std::filesystem::remove_all(root);
+}};
+
+// Two on one computer cannot both be at the port, so what is sent and what is heard are one.
+UTest Link__OnlyItsDomainCanTellWhoItIs{"Link.OnlyItsDomainCanTellWhoItIs", clause{"OFERRY-LINK"}, [] {
+    const auto ours = seed("domain"), theirs = seed("another");
+    const std::array<unsigned char, 8> one {1, 2, 3, 4, 5, 6, 7, 8}, two {8, 7, 6, 5, 4, 3, 2, 1};
+    const auto a = oferry::says(ours, 7411, one), b = oferry::says(ours, 7411, two);
+    expect(eq(oferry::hears(ours, a), std::optional<std::uint16_t>{7411}) && !oferry::hears(theirs, a));
+    // But for the word and the port the two have nothing in common.
+    int same = 0;
+    for (std::size_t i = 8; i < a.size(); ++i) same += a[i] == b[i];
+    expect(same < 6) << same;
+
+    std::mutex               lock;
+    std::vector<std::string> heard;
+    const auto port = static_cast<std::uint16_t>(20000 + std::random_device{}() % 20000);
+    oferry::Link listens{7411, [&] { return std::optional{ours}; }, [&](std::string at) { const std::scoped_lock held{lock}; heard.push_back(std::move(at)); }, port};
+    oferry::Link speaks{7499, [&] { return std::optional{ours}; }, [](std::string) {}, port}, stranger{7498, [&] { return std::optional{theirs}; }, [](std::string) {}, port};
+    static_cast<void>(stranger.say());
+    if (!listens.listening() || !speaks.say()) skip("this system lets no program send to all, or has no link");
+    expect(!speaks.say()) << "not twice in a minute";
+    const auto until = std::chrono::steady_clock::now() + 3s;
+    const auto got   = [&] { const std::scoped_lock held{lock}; return heard; };
+    while (got().empty() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(10ms);
+    if (got().empty()) skip("what is sent to all does not come back to this computer");
+    expect(eq(got().size(), 1uz) && got().front().ends_with(":7499")) << got().front();
+}};
