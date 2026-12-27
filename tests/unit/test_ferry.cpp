@@ -330,7 +330,8 @@ UTest Ferry__AKeyThatIsNoMoreIsSaid{"Ferry.AKeyThatIsNoMoreIsSaid", clause{"OFER
     b.agent.seals = {oferry::new_seal_key()};
     expect(a.write(b.agent.name(), "with the old key", false));
     expect(eventually([&] { const std::scoped_lock held{a.lock}; return a.back.size() == 1; }));
-    expect(eq(a.back.front().first, b.agent.name()) && !a.back.front().second.empty() && eq(a.ferry->stands().waiting, 0uz));
+    expect(eq(a.back.front().first, b.agent.name()) && !a.back.front().second.empty());
+    expect(eventually([&] { return a.ferry->stands().waiting == 0; }));    // whoever is told is told before the letter goes
     expect(a.write(b.agent.name(), "with the new key", false)) << "the newest card came with the answer";
     expect(eventually([&] { return b.count("with the new key") == 1; }));
 }};
