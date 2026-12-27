@@ -188,7 +188,7 @@ Made made_with(Way over_, Proof& self, const Wanted* wanted, std::int64_t now, m
 Result<std::string> proves(const oself::Statement& said, std::string_view key, std::int64_t now, std::string_view what) {
     const auto is = oself::text_in(said.body, "static");
     if (said.kind != openferry::kind::path || !said.until || !is || !openself::is_digest(*is)) return std::unexpected(Fault::malformed);
-    if (*said.until - said.when > openferry::proves.count()) return std::unexpected(Fault::late);
+    if (*said.until - said.when > openferry::proves.count() || said.when > now + openferry::apart.count()) return std::unexpected(Fault::late);
     if (*said.until + openferry::apart.count() < now) return std::unexpected(Fault::ended);
     if (*is != key || oself::text_in(said.body, "for").value_or("") != what) return std::unexpected(Fault::other);
     return said.from;

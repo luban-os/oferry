@@ -251,11 +251,24 @@ UTest Contacts__AreBoundedAndForgotten{"Contacts.AreBoundedAndForgotten", clause
         // One neighbour gives a hundred cards nobody asked for.
         for (int i = 0; i < 100; ++i) static_cast<void>(contacts.take(Node{std::format("given {}", i)}.card, kNow, "a neighbour"));
         expect(eq(contacts.size(), 8uz) && contacts.find(friend_.name()) && contacts.find(silent.name()));
+        // That one of them said something makes no more room for theirs; that something went to one does.
+        const Node one{"given 0"}, more{"one more"};
+        contacts.passed(one.name(), false);
+        static_cast<void>(contacts.take(more.card, kNow, "a neighbour"));
+        expect(eq(contacts.size(), 8uz) && !contacts.find(more.name()));
+        contacts.passed(one.name());
+        static_cast<void>(contacts.take(more.card, kNow, "a neighbour"));
+        expect(eq(contacts.size(), 9uz) && contacts.find(more.name()) && contacts.find(one.name()));
         // A hundred that one met oneself: those that were silent longest go, and not one of one's own.
         expect(contacts.lived(std::chrono::days{1}).empty());
         contacts.passed(friend_.name());
         for (int i = 0; i < 19; ++i) expect(contacts.take(Node{std::format("met {}", i)}.card, kNow).has_value());
         expect(eq(contacts.size(), 20uz) && contacts.find(own.name()) && !contacts.find(silent.name()));
+        // Those there is something to do with are kept however long they are silent, and no longer than that.
+        contacts.keep_only({own.name(), friend_.name()});
+        for (int i = 0; i < 40; ++i) static_cast<void>(contacts.lived(std::chrono::hours{1})), static_cast<void>(contacts.take(Node{std::format("later {}", i)}.card, kNow));
+        expect(eq(contacts.size(), 20uz) && contacts.find(friend_.name()));
+        contacts.keep_only({own.name()});
     }
     {   // The node was away for a year: nothing was forgotten in that time.
         oferry::Contacts contacts{root, 100, 5};

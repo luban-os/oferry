@@ -40,8 +40,10 @@ public:
     // A card. `by`: the neighbour that gave it unasked; empty: it was asked for, or its subject showed it.
     std::expected<oself::Known::Took, openself::Fault> take(std::string_view card, std::int64_t now, std::string_view by = {});
     std::optional<oself::Known>                        find(std::string_view name) const;
-    void                                               passed(std::string_view name);              // something did, between them
+    // Something did, between them. `to`: it went to them, and so their card is not one that nobody asked for.
+    void                                               passed(std::string_view name, bool to = true);
     void                                               keep(std::string_view name, bool keeps);    // it is never forgotten
+    void                                               keep_only(const std::set<std::string, std::less<>>& names);    // these, and no others
     std::vector<std::string>                           nodes(std::size_t most) const;              // the one something passed with last first
     std::size_t                                        size() const;
 
@@ -225,13 +227,13 @@ std::optional<oself::Known> Contacts::find(std::string_view name) const {
     return it == known_.end() ? std::nullopt : std::optional{it->second.known};
 }
 
-void Contacts::passed(std::string_view name) {
+void Contacts::passed(std::string_view name, bool to) {
     const std::scoped_lock held{lock_};
     const auto it = known_.find(name);
     if (it == known_.end()) return;
     it->second.last    = lived_;
     it->second.changed = true;
-    if (!std::exchange(it->second.by, {}).empty()) given_.drop(name);
+    if (to && !std::exchange(it->second.by, {}).empty()) given_.drop(name);
 }
 
 void Contacts::keep(std::string_view name, bool keeps) {
@@ -253,6 +255,12 @@ std::vector<std::string> Contacts::nodes(std::size_t most) const {
 std::size_t Contacts::size() const {
     const std::scoped_lock held{lock_};
     return known_.size();
+}
+
+void Contacts::keep_only(const std::set<std::string, std::less<>>& names) {
+    const std::scoped_lock held{lock_};
+    for (auto& [name, one] : known_)
+        if (const bool keeps = names.contains(name); std::exchange(one.keeps, keeps) != keeps) write(one);
 }
 
 std::vector<std::string> Contacts::make_room() {
