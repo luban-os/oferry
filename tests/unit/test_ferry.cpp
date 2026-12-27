@@ -141,7 +141,7 @@ public:
         const auto reach = known ? oferry::read_reach(known->card().statement.body, now()) : oferry::Result<oferry::Reach>{std::unexpected(openferry::Fault::closed)};
         if (!reach || reach->key.empty()) return false;
         const auto says = oself::signed_by({.kind = "say", .from = agent.name(), .to = {to}, .when = now(), .until = now() + kDay, .body = {{"text", text}}}, agent.key);
-        return ferry->send(*oferry::seal(ferry->cards_of(agent.name()) + says->text(), to, reach->key, now() + kDay));
+        return ferry->send(*oferry::seal(ferry->cards_of(agent.name()) + says->text(), to, reach->key, now() + openferry::kept.count()));
     }
     std::size_t count(std::string_view text) {
         const std::scoped_lock held{lock};
@@ -487,9 +487,7 @@ UTest Ferry__AClockThatIsWrongIsSaid{"Ferry.AClockThatIsWrongIsSaid", clause{"OF
         expect(eq(hub.count("early"), 0u));
         lap.sleeps(-by);
         expect(eventually([&] { return lap.ferry->stands().inboxes.size() == 1; }));
-        // What was written while the clock was behind had its day, by the right one, before it could go.
-        expect(lap.write(hub.agent.name(), "in time", false) && eventually([&] { return hub.count("in time") == 1; }));
-        expect(eventually([&] { return hub.count("early") == (by > 0ms ? 1u : 0u); }));
+        expect(eventually([&] { return hub.count("early") == 1; })) << "what was written while the clock was wrong goes as well";
         expect(lap.ferry->stands().clocks.empty() && hub.ferry->stands().clocks.empty());
     }
 }};

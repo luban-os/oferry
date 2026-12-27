@@ -195,7 +195,13 @@ std::optional<Letter> Post::read(const std::filesystem::path& at, std::int64_t n
     const auto text = file_text(at);
     const auto end  = text ? text->find('\n') : std::string::npos;
     if (end == std::string::npos) return std::nullopt;
-    auto letter = read_letter(std::string_view{*text}.substr(0, end), now);
+    const auto line   = std::string_view{*text}.substr(0, end);
+    auto       letter = read_letter(line, now);
+    // It was good when it came: the clock was ahead then, and it is kept for no longer than another.
+    if (!letter && letter.error() == Fault::late) {
+        letter = read_letter(line, oself::number_in(oself::read_object(line), "until").value_or(0));
+        if (letter) letter->until = now + openferry::kept.count();
+    }
     if (!letter) return std::nullopt;
     letter->bytes = text->substr(end + 1);
     return letter->bytes.size() == letter->size ? std::optional{std::move(*letter)} : std::nullopt;
@@ -237,6 +243,8 @@ void Post::drop(std::string_view name, std::string_view digest) {
 
 std::vector<Letter> Post::forget_old(std::int64_t now) {
     std::vector<Letter> out;
+    for (const auto& name : names())
+        for (auto& is : by_.at(name)) is.until = std::min<std::int64_t>(is.until, now + (openferry::kept + openferry::apart).count());
     for (const auto& name : names())
         for (const auto one : std::vector{by_.at(name)}) {
             if (one.until > now) continue;
