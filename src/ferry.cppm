@@ -330,6 +330,15 @@ struct Ferry::Impl {
         by.append_range(system.inbox());
         by.append_range(system.domain().nodes);
         std::string why = "nobody that both reach is known";
+        const auto  over_it = [&](Way way) -> std::unique_ptr<Path> {
+            auto path = open_path(std::move(way), proof, [&](const oself::Card& is) { return is.name() == node; }, system.now(), bounds.opens);
+            if (path) return met((*path)->peer()), std::move(*path);
+            why = std::move(path.error());
+            return nullptr;
+        };
+        // It takes its letters here: it is told to come for this as well.
+        if (auto way = comes(std::string{node}))
+            if (auto path = over_it(std::move(way))) return path;
         for (const auto& relay : way(self, {}, by, {})) {
             if (relay == node) continue;
             auto to = opened(direct(relay), openferry::For::relay, {{"to", node}});
@@ -337,12 +346,7 @@ struct Ferry::Impl {
                 why = std::move(to.error());
                 continue;
             }
-            auto path = open_path(std::move(*to), proof, [&](const oself::Card& is) { return is.name() == node; }, system.now(), bounds.opens);
-            if (path) {
-                met((*path)->peer());
-                return path;
-            }
-            why = std::move(path.error());
+            if (auto path = over_it(std::move(*to))) return path;
         }
         return std::unexpected(std::move(why));
     }
@@ -492,6 +496,11 @@ struct Ferry::Impl {
         };
         const auto there = way(self, node ? letter.to : std::string{}, reach ? reach->inbox : std::vector<std::string>{}, {});
         if (std::ranges::any_of(there, offer)) return true;
+        // Its receiver takes its letters here.
+        if (reach && std::ranges::contains(reach->inbox, self) && system.takes(letter.to) && keeps(letter, own ? self : std::string{from})) {
+            if (own) system.went(letter, self);
+            return true;
+        }
         // One that was given to this node to go on is not given to a third of the domain.
         return own && std::ranges::any_of(way(self, {}, system.domain().nodes, {}), [&](const std::string& at) { return !std::ranges::contains(there, at) && offer(at); });
     }
@@ -754,20 +763,23 @@ struct Ferry::Impl {
         }
         const auto known = contacts.find(letter.to);
         const auto reach = known ? read_reach(known->card().statement.body, system.now()) : Result<Reach>{std::unexpected(Fault::closed)};
-        if (system.takes(letter.to) && (!reach || std::ranges::contains(reach->inbox, self))) {
-            std::vector<std::shared_ptr<Lines>> told;
-            {
-                const std::scoped_lock held{lock};
-                if (kept.put(letter, from, system.now()) == Post::Took::full) return refuses(no::full);
-                if (const auto it = takers.find(letter.to); it != takers.end())
-                    for (const auto& node : it->second)
-                        if (const auto w = waiters.find(node); w != waiters.end()) told.push_back(w->second);
-            }
-            for (const auto& one : told) static_cast<void>(one->say({{"letter", letter.to}}));
-            return {{"took", true}};
-        }
+        if (system.takes(letter.to) && (!reach || std::ranges::contains(reach->inbox, self))) return keeps(letter, from) ? Json{{"took", true}} : refuses(no::full);
         if (std::ranges::contains(system.domain().nodes, from)) return put_out(letter, from) ? Json{{"took", true}} : refuses(no::full);
         return refuses(no::nobody);
+    }
+
+    // Until its receiver fetches it, whose node is told where it waits here. False: there is no room.
+    bool keeps(const Letter& letter, const std::string& from) {
+        std::vector<std::shared_ptr<Lines>> told;
+        {
+            const std::scoped_lock held{lock};
+            if (kept.put(letter, from, system.now()) == Post::Took::full) return false;
+            if (const auto it = takers.find(letter.to); it != takers.end())
+                for (const auto& node : it->second)
+                    if (const auto w = waiters.find(node); w != waiters.end()) told.push_back(w->second);
+        }
+        for (const auto& one : told) static_cast<void>(one->say({{"letter", letter.to}}));
+        return true;
     }
 
     // The letters that are kept for a name, to the node it says takes them.
@@ -784,7 +796,11 @@ struct Ferry::Impl {
             const std::scoped_lock held{lock};
             takers[name].insert(peer);
             all = kept.to(name, kAtATime, now);
+            // What is on its way to it from here and found nobody is tried again: it says where it is.
+            for (auto& [key, one] : due)
+                if (key.starts_with(name)) one = {}, ++changes;
         }
+        wakes.notify_all();
         if (!lines.say({{"letters", all.size()}})) return false;
         return std::ranges::all_of(all, [&](const Letter& letter) { return lines.say(letter.line()) && lines.write(letter.bytes); });
     }
@@ -827,20 +843,19 @@ struct Ferry::Impl {
         if (const auto it = waiters.find(peer); it != waiters.end() && it->second == own) waiters.erase(it);
     }
 
-    // The two streams are joined from the next byte on: what the two say then is for one another.
-    void relays(Lines& lines, const std::string& peer, const std::string& to) {
+    // A stream of its own from a node that waits here, which is told to open one; nothing: it does not, or waits here no more.
+    Way comes(const std::string& to) {
         const auto             id   = some_id();
         const auto             here = std::make_shared<Meeting>();
         std::shared_ptr<Lines> told;
         here->node = to;
-        if (system.relays(peer, to)) {
+        {
             const std::scoped_lock held{lock};
-            if (const auto it = waiters.find(to); it != waiters.end() && !over) {
-                told = it->second;
-                meetings.emplace(id, here);
-            }
+            const auto             it = waiters.find(to);
+            if (it == waiters.end() || over) return nullptr;
+            told = it->second;
+            meetings.emplace(id, here);
         }
-        if (!told) return static_cast<void>(lines.say(refuses(no::away)));
         static_cast<void>(told->say({{"relayed", id}}));
         Way other;
         {
@@ -849,10 +864,14 @@ struct Ferry::Impl {
             here->over = true;
             other      = std::move(here->other);
         }
-        {
-            const std::scoped_lock held{lock};
-            meetings.erase(id);
-        }
+        const std::scoped_lock held{lock};
+        meetings.erase(id);
+        return other;
+    }
+
+    // The two streams are joined from the next byte on: what the two say then is for one another.
+    void relays(Lines& lines, const std::string& peer, const std::string& to) {
+        const auto other = system.relays(peer, to) ? comes(to) : nullptr;
         if (!other) return static_cast<void>(lines.say(refuses(no::away)));
         if (!lines.say(yes())) return;
         const auto one = lines.rest();

@@ -336,6 +336,36 @@ UTest Ferry__TwoBehindWallsMeetWhereBothCome{"Ferry.TwoBehindWallsMeetWhereBothC
     expect(!refused && eq(refused.error(), std::string{"away"}));
 }};
 
+// Of two that work together one is behind a wall, and there is no third: it takes its letters at the other, and that one, which
+// cannot come to it, has all it needs of it by what it waits on.
+UTest Ferry__OneBehindAWallTakesItsLettersAtTheOther{"Ferry.OneBehindAWallTakesItsLettersAtTheOther", clause{"OFERRY-RELAY"}, clause{"OFERRY-LETTERS"}, [] {
+    World    world;
+    Computer home{world, "home"}, away{world, "away"};
+    home.takes_for = {away.agent.name(), away.is.name()};
+    home.there(), away.there();
+    world.separate("home", "away");
+    away.meets(home), home.meets(away);
+    // What it says before it is known where it takes its letters lies here, and goes as soon as that is said.
+    expect(home.write(away.agent.name(), "the first", false));
+    expect(eventually([&] { return home.ferry->stands().waiting == 1; }));
+    {
+        const std::scoped_lock held{away.lock};
+        away.inboxes = {away.is.name(), home.is.name()};
+    }
+    away.ferry->changed();
+    expect(eventually([&] { return away.count("the first") == 1; })) << home.ferry->stands().waiting << home.ferry->stands().kept;
+    expect(home.write(away.agent.name(), "the second", false) && eventually([&] { return away.count("the second") == 1; }));
+    expect(eventually([&] { return home.ferry->stands().waiting == 0 && home.ferry->stands().kept == 0; }));
+    expect(std::ranges::contains(home.at_whom, home.is.name())) << "it was taken where its receiver looks";
+    // And what goes with a statement is had from there.
+    away.things[oself::sha256("a file")] = "a file";
+    std::string got;
+    const auto  done = home.ferry->fetch(away.is.name(), oself::sha256("a file"), 100, [&](std::string_view piece) { got += piece; return true; });
+    expect(done.has_value() && eq(got, "a file")) << (done ? "" : done.error());
+    away.away();
+    expect(!home.ferry->open(away.is.name(), openferry::For::content).has_value());
+}};
+
 UTest Ferry__WhatIsFetchedIsWhatWasAskedFor{"Ferry.WhatIsFetchedIsWhatWasAskedFor", clause{"OFERRY-CONTENT"}, [] {
     World    world;
     Computer a{world, "a"}, b{world, "b"};
