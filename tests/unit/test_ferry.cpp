@@ -231,6 +231,8 @@ UTest Ferry__WhoeverIsAwayFindsTheirLetters{"Ferry.WhoeverIsAwayFindsTheirLetter
     // It is there: what comes to the office is told at once.
     expect(a.write(b.agent.name(), "while you were there"));
     expect(eventually([&] { return b.count("while you were there") == 1; }));
+    // One that has it says so afterwards; one that ends in between is given it once more.
+    expect(eventually([&] { return office.ferry->stands().kept == 0; }));
     b.away();
     for (int i = 0; i < 100; ++i) expect(a.write(b.agent.name(), std::format("letter {}", i), i % 10 == 0));
     expect(eventually([&] { return office.ferry->stands().kept == 100; }));
