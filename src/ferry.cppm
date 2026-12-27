@@ -910,10 +910,14 @@ void Ferry::heard(std::string at) {
         const auto nodes = of.system.domain().nodes;
         const auto path  = open_path(of.seen(std::move(*way)), of.proof, [&](const oself::Card& is) { return std::ranges::contains(nodes, is.name()); }, of.system.now(), of.bounds.opens);
         if (!path) return;
-        of.met((*path)->peer());
+        // Where it is comes first: whoever finds that it is known can reach it.
         {
             const std::scoped_lock held{of.lock};
             of.near.insert_or_assign((*path)->name(), at);
+        }
+        of.met((*path)->peer());
+        {
+            const std::scoped_lock held{of.lock};
             ++of.changes;
             for (auto& one : of.due | std::views::values) one = {};
         }
