@@ -771,12 +771,17 @@ struct Ferry::Impl {
     // Until its receiver fetches it, whose node is told where it waits here. False: there is no room.
     bool keeps(const Letter& letter, const std::string& from) {
         std::vector<std::shared_ptr<Lines>> told;
+        // Those that took letters for it here, and those its card names: one may have asked before its receiver was known here.
+        const auto known = contacts.find(letter.to);
+        const auto reach = known ? read_reach(known->card().statement.body, system.now()) : Result<Reach>{std::unexpected(Fault::closed)};
+        std::set<std::string> nodes;
+        if (reach) nodes.insert_range(reach->inbox);
         {
             const std::scoped_lock held{lock};
             if (kept.put(letter, from, system.now()) == Post::Took::full) return false;
-            if (const auto it = takers.find(letter.to); it != takers.end())
-                for (const auto& node : it->second)
-                    if (const auto w = waiters.find(node); w != waiters.end()) told.push_back(w->second);
+            if (const auto it = takers.find(letter.to); it != takers.end()) nodes.insert_range(it->second);
+            for (const auto& node : nodes)
+                if (const auto w = waiters.find(node); w != waiters.end()) told.push_back(w->second);
         }
         for (const auto& one : told) static_cast<void>(one->say({{"letter", letter.to}}));
         return true;

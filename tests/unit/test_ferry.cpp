@@ -366,6 +366,25 @@ UTest Ferry__OneBehindAWallTakesItsLettersAtTheOther{"Ferry.OneBehindAWallTakesI
     expect(!home.ferry->open(away.is.name(), openferry::For::content).has_value());
 }};
 
+// One waits at the other before that one has heard of whoever it takes letters for: it is told of the first letter all the same.
+UTest Ferry__WhoeverWaitsBeforeItIsKnownIsToldLater{"Ferry.WhoeverWaitsBeforeItIsKnownIsToldLater", clause{"OFERRY-LETTERS"}, clause{"OFERRY-RELAY"}, [] {
+    World    world;
+    Computer home{world, "home"}, away{world, "away"};
+    world.separate("home", "away");
+    away.inboxes = {away.is.name(), home.is.name()};
+    home.there(), away.there();
+    away.meets(home);
+    away.ferry->changed();
+    expect(fatal(eventually([&] { return std::ranges::contains(away.ferry->stands().inboxes, home.is.name()); })));
+    std::this_thread::sleep_for(300ms);    // it asked for its letters there, and was told that nobody of that name is known
+    {
+        const std::scoped_lock held{home.lock};
+        home.takes_for = {away.agent.name()};
+    }
+    home.meets(away);
+    expect(home.write(away.agent.name(), "are you there", false) && eventually([&] { return away.count("are you there") == 1; }));
+}};
+
 UTest Ferry__WhatIsFetchedIsWhatWasAskedFor{"Ferry.WhatIsFetchedIsWhatWasAskedFor", clause{"OFERRY-CONTENT"}, [] {
     World    world;
     Computer a{world, "a"}, b{world, "b"};
