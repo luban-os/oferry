@@ -102,6 +102,7 @@ public:
         std::size_t waiting { 0 }, kept { 0 }, paths { 0 }, contacts { 0 };    // letters that wait to go; that wait for others
         std::vector<std::string> inboxes;                                         // where this node waits now
         std::map<std::string, Why> why;                                           // by whom a letter is to: what became of it when it was tried last
+        std::map<std::string, milliseconds> clocks;                               // the nodes there is no path to for that, and how far theirs is ahead
     };
     Stands                                  stands() const;
 
@@ -132,7 +133,8 @@ constexpr auto        kIdle = std::chrono::seconds{60};
 constexpr auto        kCold = std::chrono::seconds{60};     // an address that did not answer is tried after the others for so long
 constexpr auto        kSoon = std::chrono::seconds{3};      // over a path that was open already: it may have gone with the network it was on
 constexpr auto        kSeeks = std::chrono::seconds{2};     // one that is asked for on the link answers within this, or is not there
-constexpr auto        kSlept = std::chrono::seconds{30};    // the clock went on by so much more than this program did
+constexpr auto        kClocks = std::chrono::minutes{10};   // so long a node whose clock was another is known by that: who waits asks more often
+constexpr auto        kSlept = std::chrono::seconds{30};    // the clock went on by so much more than this program did, or by less: it was set
 
 // Every stream there is, so that all of them can be ended at once.
 class Streams {
@@ -293,6 +295,7 @@ struct Ferry::Impl {
     std::map<std::string, std::weak_ptr<Stream>, std::less<>>     holds;       // the paths on which this node waits
     std::map<std::string, std::size_t, std::less<>>               paths;       // that others opened, by whom
     std::map<std::string, std::pair<Clock::time_point, int>, std::less<>> passed_on;
+    std::map<std::string, std::pair<milliseconds, Clock::time_point>, std::less<>> clocks;    // the nodes whose are another, by how much, and when that was seen
     std::set<std::string>                waits_at, waiting;                    // inboxes: seen to; where the wait stands
     std::uint64_t                        changes { 0 };
 
@@ -410,9 +413,7 @@ struct Ferry::Impl {
             }
         }
         if (!way) return std::unexpected(std::move(way.error()));
-        auto path = open_path(seen(std::move(*way)), proof, [&](const oself::Card& is) { return is.name() == node; }, system.now(), bounds.opens);
-        if (path) met((*path)->peer());
-        return path;
+        return over_it(seen(std::move(*way)), node);
     }
     using Paths = Tries<std::unique_ptr<Path>>;
     void add_direct(Paths& into, const std::string& node, bool colds) {
@@ -425,11 +426,30 @@ struct Ferry::Impl {
         return tries.empty() ? std::unexpected("it does not say where it is") : first_of(std::move(tries), {});
     }
 
-    // Over a stream that another node joined to one of that node's.
+    // Over a stream to it, or one that another node joined to one of that node's.
     std::expected<std::unique_ptr<Path>, std::string> over_it(Way way, const std::string& node) {
         auto path = open_path(std::move(way), proof, [&](const oself::Card& is) { return is.name() == node; }, system.now(), bounds.opens);
-        if (path) met((*path)->peer());
-        return path;
+        if (!path) return std::unexpected(has_another_clock(path.error()));
+        met((*path)->peer());
+        return std::move(*path);
+    }
+    std::string has_another_clock(const NoPath& no) {
+        if (no.node.empty()) return no.why;
+        const bool known = contacts.find(no.node).has_value();    // what is kept of strangers has a bound
+        const std::scoped_lock held{lock};
+        std::erase_if(clocks, [now = Clock::now()](const auto& one) { return now - one.second.second > kClocks; });
+        if (known) clocks.insert_or_assign(no.node, std::pair{no.ahead, Clock::now()});
+        return std::string{openferry::no::clock};
+    }
+    bool is_by_clock(std::string_view node) const {
+        const std::scoped_lock held{lock};
+        const auto it = clocks.find(node);
+        return it != clocks.end() && Clock::now() - it->second.second < kClocks;
+    }
+    std::unique_ptr<Path> answered(Way way) {
+        auto path = answer_path(std::move(way), proof, system.now(), bounds.opens);
+        if (!path) static_cast<void>(has_another_clock(path.error()));
+        return path ? std::move(*path) : nullptr;
     }
     // By every way there is to it: it waits here; where it is; through one that both reach, where it takes its letters or one of this
     // node's own; where it says that it is now, for one of its own that is asked for on the link; where a newer card of it says so; and
@@ -464,6 +484,7 @@ struct Ferry::Impl {
         tries.push_back([this, node] { return asked(node); });
         add_direct(tries, node, true);
         auto                   path = first_of(std::move(tries), {});
+        if (!path && is_by_clock(node)) return std::unexpected(std::string{no::clock});
         const std::scoped_lock held{said->first};
         if (!path && !said->second.empty()) return std::unexpected(said->second);
         return path;
@@ -492,10 +513,13 @@ struct Ferry::Impl {
 
     std::expected<Way, std::string> opened(std::expected<std::unique_ptr<Path>, std::string> path, openferry::For what, Json more) {
         if (!path) return std::unexpected(std::move(path.error()));
+        const auto node = (*path)->name();
         Lines lines{std::move(*path)};
         Json  first {{"for", openferry::name_of(what)}};
         first.update(more);
         const auto answer = lines.say(first) ? lines.object(bounds.answers) : std::nullopt;
+        if (const auto theirs = answer && answer->value("no", std::string{}) == no::clock ? oself::number_in(*answer, "now") : std::nullopt)
+            return std::unexpected(has_another_clock({{}, node, milliseconds{*theirs - system.now()}}));
         if (!is_yes(answer)) return std::unexpected(answer ? answer->value("no", std::string{"it refuses"}) : std::string{"it did not answer"});
         return lines.rest();
     }
@@ -503,6 +527,10 @@ struct Ferry::Impl {
     void met(const oself::Card& peer) {
         static_cast<void>(contacts.take(peer.statement.text(), system.now()));
         contacts.passed(peer.name());
+        {
+            const std::scoped_lock held{lock};
+            clocks.erase(peer.name());
+        }
         if (std::ranges::contains(system.domain().nodes, peer.name())) contacts.keep(peer.name(), true);
     }
 
@@ -656,7 +684,7 @@ struct Ferry::Impl {
             const auto answer = question(at, {{"put", letter.line()}}, letter.bytes);
             if (!answer) {
                 away.insert(at);
-                if (why.why.empty() || why.why == no::away) why = {at, std::string{no::away}};
+                if (why.why.empty() || why.why == no::away) why = {at, std::string{is_by_clock(at) ? no::clock : no::away}};
                 return false;
             }
             if (answer->value("took", false)) {
@@ -756,7 +784,7 @@ struct Ferry::Impl {
                     contacts.save();
                     // The clock went on while this program did not: the computer slept, and may be somewhere else.
                     const auto then = std::exchange(here, system.now());
-                    if (milliseconds{here - then} - std::chrono::duration_cast<milliseconds>(now - minute) > kSlept) wakes_up();
+                    if (std::chrono::abs(milliseconds{here - then} - std::chrono::duration_cast<milliseconds>(now - minute)) > kSlept) wakes_up();
                     minute = now;
                     held.lock();
                 }
@@ -822,7 +850,7 @@ struct Ferry::Impl {
     void is_reached_by(const std::string& relay, const std::string& id) {
         auto way = opened(direct(relay), openferry::For::relayed, {{"id", id}});
         if (!way) return;
-        if (auto path = answer_path(std::move(*way), proof, system.now(), bounds.opens)) serve(std::move(*path));
+        if (auto path = answered(std::move(*way))) serve(std::move(path));
     }
 
     // Paths that were open lead nowhere, and nobody of one's own is known to be where they were.
@@ -888,7 +916,7 @@ struct Ferry::Impl {
             ++paths[""];    // nobody yet
         }
         crew.start([this, raw = std::make_shared<Way>(seen(std::move(raw)))] {
-            if (auto path = answer_path(std::move(*raw), proof, system.now(), bounds.opens)) serve(std::move(*path));
+            if (auto path = answered(std::move(*raw))) serve(std::move(path));
             leaves("");
         });
     }
@@ -1152,7 +1180,7 @@ void Ferry::heard(std::string at) {
         auto nodes = of.system.domain().nodes;
         nodes.append_range(of.system.expects());
         const auto path  = open_path(of.seen(std::move(*way)), of.proof, [&](const oself::Card& is) { return std::ranges::contains(nodes, is.name()); }, of.system.now(), of.bounds.opens);
-        if (!path) return;
+        if (!path) return static_cast<void>(of.has_another_clock(path.error()));
         // Where it is comes first: whoever finds that it is known can reach it.
         {
             const std::scoped_lock held{of.lock};
@@ -1248,6 +1276,8 @@ Ferry::Stands Ferry::stands() const {
     out.inboxes.assign(impl_->waiting.begin(), impl_->waiting.end());
     for (const auto& [key, one] : impl_->due)
         if (one.rest.count() != 0) out.why.insert_or_assign(key.substr(0, key.find('/')), one.why);
+    for (const auto& [node, is] : impl_->clocks)
+        if (Clock::now() - is.second < kClocks) out.clocks.emplace(node, is.first);
     return out;
 }
 

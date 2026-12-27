@@ -70,10 +70,10 @@ struct Node {
 };
 
 struct Two {
-    std::expected<std::unique_ptr<oferry::Path>, std::string> one, other;
+    std::expected<std::unique_ptr<oferry::Path>, oferry::NoPath> one, other;
 };
 Two between(Node& a, Node& b, std::string_view meant, oferry::Way over_a, oferry::Way over_b, std::int64_t now = kNow) {
-    Two out {std::unexpected(""), std::unexpected("")};
+    Two out {std::unexpected(oferry::NoPath{}), std::unexpected(oferry::NoPath{})};
     std::jthread answers{[&] { out.other = oferry::answer_path(std::move(over_b), b.proof, now, 5s); }};
     out.one = oferry::open_path(std::move(over_a), a.proof, [&](const oself::Card& is) { return is.name() == meant; }, now, 5s);
     return out;
@@ -121,7 +121,7 @@ UTest Path__IsBetweenTwoThatProvedTheirNames{"Path.IsBetweenTwoThatProvedTheirNa
     {
         auto [x, y] = oferry::two_ends();
         auto [one, other] = between(a, b, b.name(), std::move(x), std::move(y));
-        expect(fatal(one.has_value() && other.has_value())) << (one ? "" : one.error()) << (other ? "" : other.error());
+        expect(fatal(one.has_value() && other.has_value())) << (one ? "" : one.error().why) << (other ? "" : other.error().why);
         expect(eq((*one)->name(), b.name()) && eq((*other)->name(), a.name()));
         // More than one message of Noise holds, both ways at once.
         std::string large;
@@ -141,7 +141,7 @@ UTest Path__IsBetweenTwoThatProvedTheirNames{"Path.IsBetweenTwoThatProvedTheirNa
         auto [x, y] = oferry::two_ends();
         std::string said;
         auto [one, other] = between(a, b, c.name(), std::make_unique<Changes>(std::move(x), [&](std::string& bytes) { said += bytes; }), std::move(y));
-        expect(!one && eq(one.error(), std::string{"it is another node"}) && !other);
+        expect(!one && eq(one.error().why, std::string{"it is another node"}) && !other);
         expect(eq(said.size(), 34uz)) << "the first message, a key that is of nobody";
     }
     {   // One that shows another's card has not its key.
@@ -166,7 +166,7 @@ UTest Path__OneInsideOfItIsForItsOwnThing{"Path.OneInsideOfItIsForItsOwnThing", 
     auto [one, other] = between(a, b, b.name(), std::move(x), std::move(y));
     expect(fatal(one.has_value() && other.has_value()));
     auto [in, there] = between(a_bus, b_bus, b.name(), std::move(*one), std::move(*other));
-    expect(fatal(in.has_value() && there.has_value())) << (in ? "" : in.error()) << (there ? "" : there.error());
+    expect(fatal(in.has_value() && there.has_value())) << (in ? "" : in.error().why) << (there ? "" : there.error().why);
     expect(eq((*there)->name(), a.name()) && (*in)->write("hello") && eq(all_of(**there, 5), "hello"));
     for (const bool which : {false, true}) {
         auto [v, w] = oferry::two_ends();

@@ -38,7 +38,7 @@ private:
     Bytes32      secret_ {}, key_ {};
     std::mutex   lock_;
     std::string  said_;
-    std::int64_t until_ { 0 };
+    std::int64_t from_ { 0 }, until_ { 0 };
 };
 
 class Path final : public Stream {
@@ -58,11 +58,18 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Over a stream this node opened, or somebody else. Else why there is none, in a line. Who opens one says who is `wanted`, and
-// tells nobody else who it is itself.
+// Why there is none, in a line. Where the other proved who it is and the time alone is wrong, it is `node`, and its clock is `ahead` of
+// this one's by so much or more, or behind it, below 0.
+struct NoPath {
+    std::string  why, node;
+    milliseconds ahead {};
+};
+
+// Over a stream this node opened, or somebody else. Who opens one says who is `wanted`, and tells nobody else who it is itself. Whoever
+// comes with another time is told this one's.
 using Wanted = std::function<bool(const oself::Card&)>;
-std::expected<std::unique_ptr<Path>, std::string> open_path(Way over, Proof& self, const Wanted& wanted, std::int64_t now, milliseconds most);
-std::expected<std::unique_ptr<Path>, std::string> answer_path(Way over, Proof& self, std::int64_t now, milliseconds most);
+std::expected<std::unique_ptr<Path>, NoPath> open_path(Way over, Proof& self, const Wanted& wanted, std::int64_t now, milliseconds most);
+std::expected<std::unique_ptr<Path>, NoPath> answer_path(Way over, Proof& self, std::int64_t now, milliseconds most);
 
 }  // namespace luban::oferry
 
@@ -129,11 +136,11 @@ struct Path::Impl {
 
 namespace {
 
-using Made = std::expected<std::unique_ptr<Path>, std::string>;
-std::unexpected<std::string> fails(std::string why) { return std::unexpected(std::move(why)); }
+using Made = std::expected<std::unique_ptr<Path>, NoPath>;
+std::unexpected<NoPath> fails(std::string why) { return std::unexpected(NoPath{std::move(why), {}, {}}); }
 
 // Who is at the other end, by what it said and the key the handshake proved.
-std::expected<oself::Card, std::string> who_is(const std::string& theirs, NoiseHandshakeState* state, const Proof& self, std::int64_t now) {
+std::expected<oself::Card, NoPath> who_is(const std::string& theirs, NoiseHandshakeState* state, const Proof& self, std::int64_t now) {
     std::array<std::uint8_t, 32> key {};
     if (!well(noise_dhstate_get_public_key(noise_handshakestate_get_remote_public_key_dh(state), key.data(), key.size()))) return fails("it has no key");
     const auto said = oself::read_all(theirs);
@@ -146,6 +153,19 @@ std::expected<oself::Card, std::string> who_is(const std::string& theirs, NoiseH
     if (const auto name = proves(*statement, oself::hex(key), now, self.what()); !name) return fails(std::format("it does not prove its name: {}", openferry::name_of(name.error())));
     if (card->name() == self.name()) return fails("it is this node");
     return std::move(*card);
+}
+// The same, and where it would be good at the time it was said, by how much that is another.
+std::expected<oself::Card, NoPath> who_is_now(const std::string& theirs, NoiseHandshakeState* state, const Proof& self, std::int64_t now) {
+    auto is = who_is(theirs, state, self, now);
+    if (is) return is;
+    const auto said = oself::read_all(theirs);
+    if (!said || said->size() != 2 || !(*said)[1].until) return is;
+    const auto& proof = (*said)[1];
+    const auto  apart = openferry::apart.count();
+    const auto  ahead = proof.when > now + apart ? proof.when - now : *proof.until + apart < now ? *proof.until - now : 0;
+    const auto  then  = ahead ? who_is(theirs, state, self, proof.when) : is;
+    if (!then) return is;
+    return std::unexpected(NoPath{"its clock is another", then->name(), milliseconds{ahead}});
 }
 
 Made made_with(Way over_, Proof& self, const Wanted* wanted, std::int64_t now, milliseconds most) {
@@ -163,12 +183,12 @@ Made made_with(Way over_, Proof& self, const Wanted* wanted, std::int64_t now, m
         || !well(noise_handshakestate_start(raw)))
         return fails("the handshake cannot begin");
     // -> e;  <- e, ee, s, es (who it is);  -> s, se (who it is)
-    std::expected<oself::Card, std::string> peer = fails("");
+    std::expected<oself::Card, NoPath> peer = fails("");
     if (wanted) {
         if (!tell(raw, over, {})) return fails("it ended at the beginning");
         const auto theirs = hear(raw, over, until);
         if (!theirs) return fails("it did not answer as a node does");
-        if (!(peer = who_is(*theirs, raw, self, now))) return fails(std::move(peer.error()));
+        if (!(peer = who_is_now(*theirs, raw, self, now))) return std::unexpected(std::move(peer.error()));
         if (!(*wanted)(*peer)) return fails("it is another node");
         if (!tell(raw, over, *mine)) return fails("it ended in the handshake");
     } else {
@@ -176,11 +196,17 @@ Made made_with(Way over_, Proof& self, const Wanted* wanted, std::int64_t now, m
         if (!tell(raw, over, *mine)) return fails("it ended in the handshake");
         const auto theirs = hear(raw, over, until);
         if (!theirs) return fails("it did not end the handshake");
-        if (!(peer = who_is(*theirs, raw, self, now))) return fails(std::move(peer.error()));
+        peer = who_is_now(*theirs, raw, self, now);
+        if (!peer && peer.error().node.empty()) return std::unexpected(std::move(peer.error()));
     }
     NoiseCipherState *sends = nullptr, *reads = nullptr;
     if (!well(noise_handshakestate_split(raw, &sends, &reads))) return fails("the handshake did not end");
-    return std::make_unique<Path>(std::make_unique<Path::Impl>(std::move(over), std::move(*peer), Cipher{sends}, Cipher{reads}));
+    if (peer) return std::make_unique<Path>(std::make_unique<Path::Impl>(std::move(over), std::move(*peer), Cipher{sends}, Cipher{reads}));
+    // It hears why, and nothing else is done for it (openferry 5.3).
+    Lines tells{std::make_unique<Path>(std::make_unique<Path::Impl>(std::move(over), oself::Card{}, Cipher{sends}, Cipher{reads}))};
+    if (tells.object(std::max(milliseconds{0}, std::chrono::ceil<milliseconds>(until - std::chrono::steady_clock::now()))))
+        static_cast<void>(tells.say({{"no", openferry::no::clock}, {"now", now}}));
+    return std::unexpected(std::move(peer.error()));
 }
 
 }  // namespace
@@ -202,13 +228,14 @@ Proof::Proof(std::string name, Card card, Sign sign, std::string what) : name_(s
 
 std::optional<std::string> Proof::text(std::int64_t now) {
     const std::scoped_lock held{lock_};
-    if (now >= until_) {
+    if (now >= until_ || now < from_) {    // or the clock was set back
         const auto lasts = openferry::proves.count();
         oself::Json body = {{"static", oself::hex(key_)}};
         if (!what_.empty()) body["for"] = what_;
         const auto said  = sign_({.kind = std::string{openferry::kind::path}, .from = name_, .when = now, .until = now + lasts, .body = std::move(body)});
         if (!said) return std::nullopt;
         said_  = said->text();
+        from_  = now;
         until_ = now + lasts / 2;    // another long before this one has ended
     }
     return card_() + said_;
@@ -270,10 +297,10 @@ bool Path::write(std::string_view bytes) {
     return true;
 }
 
-std::expected<std::unique_ptr<Path>, std::string> open_path(Way over, Proof& self, const Wanted& wanted, std::int64_t now, milliseconds most) {
+std::expected<std::unique_ptr<Path>, NoPath> open_path(Way over, Proof& self, const Wanted& wanted, std::int64_t now, milliseconds most) {
     return made_with(std::move(over), self, &wanted, now, most);
 }
-std::expected<std::unique_ptr<Path>, std::string> answer_path(Way over, Proof& self, std::int64_t now, milliseconds most) {
+std::expected<std::unique_ptr<Path>, NoPath> answer_path(Way over, Proof& self, std::int64_t now, milliseconds most) {
     return made_with(std::move(over), self, nullptr, now, most);
 }
 

@@ -458,6 +458,42 @@ UTest Ferry__WhoeverSleptBeginsAnew{"Ferry.WhoeverSleptBeginsAnew", clause{"OFER
     expect(eq(lap.sought.load(), 1)) << "it did not sleep again";
 }};
 
+// One whose clock is wrong is let in by nobody: both are told, and it is as if nothing had been once the clock is right.
+UTest Ferry__AClockThatIsWrongIsSaid{"Ferry.AClockThatIsWrongIsSaid", clause{"OFERRY-PATH"}, clause{"OFERRY-LETTERS"}, [] {
+    for (const milliseconds by : {milliseconds{1h}, milliseconds{-50h}}) {
+        World    world;
+        Computer lap{world, "lap"}, hub{world, "hub"};
+        lap.inboxes = {hub.is.name()};
+        hub.takes_for = {lap.is.name(), lap.agent.name()};
+        lap.sleeps(by);
+        lap.there(), hub.there();
+        lap.meets(hub), hub.meets(lap);
+        const auto path = lap.ferry->open(hub.is.name(), openferry::For::bus);
+        expect(!path && eq(path.error(), openferry::no::clock)) << (path ? "" : path.error());
+        const auto far = [&](Computer& at, Computer& of) {
+            const auto clocks = at.ferry->stands().clocks;
+            const auto it     = clocks.find(of.is.name());
+            return it == clocks.end() ? 0h : std::chrono::round<std::chrono::hours>(it->second);
+        };
+        // From where it is said to whoever comes it is exact; who hears a proof knows it is so much at least, which is good for a day.
+        if (by > 0ms) expect(eq(far(lap, hub), -1h) && eventually([&] { return far(hub, lap) == 1h; })) << far(lap, hub);
+        else expect(eventually([&] { return far(hub, lap) <= -25h || far(lap, hub) >= 25h; })) << far(lap, hub) << far(hub, lap);
+        expect(lap.ferry->stands().inboxes.empty() && lap.write(hub.agent.name(), "early", false));
+        expect(eventually([&] {
+            const auto why = lap.ferry->stands().why;
+            const auto it  = why.find(hub.agent.name());
+            return it != why.end() && it->second.why == openferry::no::clock;
+        }));
+        expect(eq(hub.count("early"), 0u));
+        lap.sleeps(-by);
+        expect(eventually([&] { return lap.ferry->stands().inboxes.size() == 1; }));
+        // What was written while the clock was behind had its day, by the right one, before it could go.
+        expect(lap.write(hub.agent.name(), "in time", false) && eventually([&] { return hub.count("in time") == 1; }));
+        expect(eventually([&] { return hub.count("early") == (by > 0ms ? 1u : 0u); }));
+        expect(lap.ferry->stands().clocks.empty() && hub.ferry->stands().clocks.empty());
+    }
+}};
+
 // One waits at the other before that one has heard of whoever it takes letters for: it is told of the first letter all the same.
 UTest Ferry__WhoeverWaitsBeforeItIsKnownIsToldLater{"Ferry.WhoeverWaitsBeforeItIsKnownIsToldLater", clause{"OFERRY-LETTERS"}, clause{"OFERRY-RELAY"}, [] {
     World    world;
