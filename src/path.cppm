@@ -13,23 +13,26 @@ using oself::Bytes32;
 template <class T>
 using Result = std::expected<T, Fault>;
 
-// The name of whoever says this in a statement of kind `path` that is good, where it is of the key that was proved (5.3).
-Result<std::string> proves(const oself::Statement& said, std::string_view key, std::int64_t now);
+// The name of whoever says this in a statement of kind `path` that is good, where it is of the key that was proved (5.3) and for this:
+// nothing, for a path as such, or `bus`, for one inside of it (5.6).
+Result<std::string> proves(const oself::Statement& said, std::string_view key, std::int64_t now, std::string_view what = {});
 
-// What a node shows to whoever is at the other end. Its key is made with it and kept nowhere.
+// What a node shows to whoever is at the other end, who is to show the same: a path for one thing is none for another. Its key is made
+// with it and kept nowhere.
 class Proof {
 public:
     using Card = std::function<std::string()>;                                           // the newest
     using Sign = std::function<std::optional<oself::Statement>(oself::Statement)>;       // as the node
-    Proof(std::string name, Card card, Sign sign);
+    Proof(std::string name, Card card, Sign sign, std::string what = {});
 
     const std::string&         name() const { return name_; }
+    const std::string&         what() const { return what_; }
     // The card and the statement; nothing where it cannot be signed now.
     std::optional<std::string> text(std::int64_t now);
     const Bytes32&             secret() const { return secret_; }
 
 private:
-    std::string  name_;
+    std::string  name_, what_;
     Card         card_;
     Sign         sign_;
     Bytes32      secret_ {}, key_ {};
@@ -140,7 +143,7 @@ std::expected<oself::Card, std::string> who_is(const std::string& theirs, NoiseH
     if (card->keys.subject() != openself::Subject::node) return fails("it is no node");
     const auto statement = oself::check((*said)[1], &card->keys, now);
     if (!statement) return fails(std::format("what it says of its key is not taken: {}", openself::name_of(statement.error())));
-    if (const auto name = proves(*statement, oself::hex(key), now); !name) return fails(std::format("it does not prove its name: {}", openferry::name_of(name.error())));
+    if (const auto name = proves(*statement, oself::hex(key), now, self.what()); !name) return fails(std::format("it does not prove its name: {}", openferry::name_of(name.error())));
     if (card->name() == self.name()) return fails("it is this node");
     return std::move(*card);
 }
@@ -182,16 +185,16 @@ Made made_with(Way over_, Proof& self, const Wanted* wanted, std::int64_t now, m
 
 }  // namespace
 
-Result<std::string> proves(const oself::Statement& said, std::string_view key, std::int64_t now) {
+Result<std::string> proves(const oself::Statement& said, std::string_view key, std::int64_t now, std::string_view what) {
     const auto is = oself::text_in(said.body, "static");
     if (said.kind != openferry::kind::path || !said.until || !is || !openself::is_digest(*is)) return std::unexpected(Fault::malformed);
     if (*said.until - said.when > openferry::proves.count()) return std::unexpected(Fault::late);
     if (*said.until + openferry::apart.count() < now) return std::unexpected(Fault::ended);
-    if (*is != key) return std::unexpected(Fault::other);
+    if (*is != key || oself::text_in(said.body, "for").value_or("") != what) return std::unexpected(Fault::other);
     return said.from;
 }
 
-Proof::Proof(std::string name, Card card, Sign sign) : name_(std::move(name)), card_(std::move(card)), sign_(std::move(sign)) {
+Proof::Proof(std::string name, Card card, Sign sign, std::string what) : name_(std::move(name)), what_(std::move(what)), card_(std::move(card)), sign_(std::move(sign)) {
     oself::ready();
     randombytes_buf(secret_.data(), secret_.size());
     crypto_scalarmult_base(key_.data(), secret_.data());
@@ -201,7 +204,9 @@ std::optional<std::string> Proof::text(std::int64_t now) {
     const std::scoped_lock held{lock_};
     if (now >= until_) {
         const auto lasts = openferry::proves.count();
-        const auto said  = sign_({.kind = std::string{openferry::kind::path}, .from = name_, .when = now, .until = now + lasts, .body = {{"static", oself::hex(key_)}}});
+        oself::Json body = {{"static", oself::hex(key_)}};
+        if (!what_.empty()) body["for"] = what_;
+        const auto said  = sign_({.kind = std::string{openferry::kind::path}, .from = name_, .when = now, .until = now + lasts, .body = std::move(body)});
         if (!said) return std::nullopt;
         said_  = said->text();
         until_ = now + lasts / 2;    // another long before this one has ended

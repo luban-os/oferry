@@ -62,10 +62,10 @@ struct Node {
     std::string    card;
     oferry::Proof  proof;
 
-    explicit Node(std::string_view name, openself::Subject subject = openself::Subject::node)
+    explicit Node(std::string_view name, openself::Subject subject = openself::Subject::node, std::string what = {})
         : key(oself::signer(seed(name))), line(*oself::begin(subject, key, oself::hex(seed("next")), kNow)),
           card(oself::write_card(line, {.n = 1, .called = std::string{name}, .answers = {}, .introduce = false, .more = oself::Json::object()}, kNow, std::chrono::days{30}, key)->text()),
-          proof(line.name(), [this] { return card; }, [this](oself::Statement s) { return oself::signed_by(std::move(s), key); }) {}
+          proof(line.name(), [this] { return card; }, [this](oself::Statement s) { return oself::signed_by(std::move(s), key); }, std::move(what)) {}
     const std::string& name() const { return line.name(); }
 };
 
@@ -155,6 +155,23 @@ UTest Path__IsBetweenTwoThatProvedTheirNames{"Path.IsBetweenTwoThatProvedTheirNa
         expect(!between(a, someone, someone.name(), std::move(x), std::move(y)).one);
         auto [v, w] = oferry::two_ends();
         expect(!between(a, a, a.name(), std::move(v), std::move(w)).one);
+    }
+}};
+
+// Inside of a path another program of each node proves the name once more: what was said for the one is of no use in the other.
+UTest Path__OneInsideOfItIsForItsOwnThing{"Path.OneInsideOfItIsForItsOwnThing", clause{"OFERRY-PATH"}, [] {
+    using enum openself::Subject;
+    Node a{"a"}, b{"b"}, a_bus{"a", node, "bus"}, b_bus{"b", node, "bus"};
+    auto [x, y] = oferry::two_ends();
+    auto [one, other] = between(a, b, b.name(), std::move(x), std::move(y));
+    expect(fatal(one.has_value() && other.has_value()));
+    auto [in, there] = between(a_bus, b_bus, b.name(), std::move(*one), std::move(*other));
+    expect(fatal(in.has_value() && there.has_value())) << (in ? "" : in.error()) << (there ? "" : there.error());
+    expect(eq((*there)->name(), a.name()) && (*in)->write("hello") && eq(all_of(**there, 5), "hello"));
+    for (const bool which : {false, true}) {
+        auto [v, w] = oferry::two_ends();
+        const auto mixed = which ? between(a, b_bus, b.name(), std::move(v), std::move(w)) : between(a_bus, b, b.name(), std::move(v), std::move(w));
+        expect(!mixed.one && !mixed.other) << which;
     }
 }};
 
