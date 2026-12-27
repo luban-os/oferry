@@ -68,6 +68,7 @@ private:
 module :private;
 
 import mcpplibs.mwrap.libsodium;
+import mcpplibs.os.fs;
 
 namespace luban::oferry {
 
@@ -169,9 +170,7 @@ Post::Took Post::put(const Letter& letter, std::string_view from, std::int64_t n
     auto line    = letter.line();
     line["from"] = from;
     line["came"] = now;
-    const auto  to = file(letter.to, digest);
-    std::error_code ec;
-    std::filesystem::create_directories(to.parent_path(), ec);
+    const auto to   = file(letter.to, digest);
     const auto text = line.dump() + "\n" + letter.bytes, key = std::format("{}/{}", letter.to, digest);
     auto gone = kept_.put(key, std::string{from}, text.size());
     if (std::ranges::contains(gone, key)) {    // whoever brought it has its share, and room is made for nobody by it
@@ -179,18 +178,11 @@ Post::Took Post::put(const Letter& letter, std::string_view from, std::int64_t n
         for (const auto& one : gone) forget(one);
         return Took::full;
     }
-    auto half = to;
-    half += ".new";
-    bool well = false;
-    {
-        std::ofstream out {half, std::ios::binary | std::ios::trunc};
-        out.write(text.data(), static_cast<std::streamsize>(text.size()));
-        out.flush();
-        well = static_cast<bool>(out);
-    }
-    if (well) std::filesystem::rename(half, to, ec);
-    if (!well || ec) {
-        std::filesystem::remove(half, ec);
+    // Whoever brought it forgets it on this word: it is here after the power was gone (6.1).
+    std::error_code ec;
+    const bool      anew = std::filesystem::create_directories(to.parent_path(), ec);
+    if (!mcpplibs::os::fs::write_atomic(to, text) || !mcpplibs::os::fs::sync(to.parent_path()) || (anew && !mcpplibs::os::fs::sync(root_))) {
+        std::filesystem::remove(to, ec);
         kept_.drop(key);
         return Took::full;
     }
