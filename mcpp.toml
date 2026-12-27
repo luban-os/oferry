@@ -31,7 +31,7 @@ mcpplibs.os        = "0.4.24"
 mcpplibs.mwrap     = { version = "2026.12.23.1", features = ["libsodium", "noise_c"] }
 # By commit until they are in the index.
 openlifa.openferry = { git = "https://github.com/openlifa/openferry.git", rev = "3a1e7c95dce4da841edfa73aafc0ba1ab16f3e04" }
-luban.oself        = { git = "https://github.com/luban-os/oself.git", rev = "9692f0bb802d0d3d6e44ddfb6fb942e8942e7f55" }
+luban.oself        = { git = "https://github.com/luban-os/oself.git", rev = "182b80eec5c0a6e6aac0c30a9ed057c7c312baef" }
 
 # openkal is the only system interface; the implementation is chosen by the target, and an ok image
 # (`<arch>-openkal`) gets its own from its platform.
