@@ -950,8 +950,9 @@ std::optional<oself::Known> Ferry::ask(std::string_view name) {
 }
 
 std::expected<Way, std::string> Ferry::open(std::string_view node, openferry::For what, Json more) {
-    auto way = impl_->opened(impl_->direct(node), what, more);
-    return way ? std::move(way) : impl_->opened(impl_->relayed(node), what, std::move(more));
+    // What it answers where it was reached holds by any other way as well.
+    auto path = impl_->direct(node);
+    return impl_->opened(path ? std::move(path) : impl_->relayed(node), what, std::move(more));
 }
 
 std::expected<void, std::string> Ferry::fetch(std::string_view node, std::string_view digest, std::uint64_t most, const std::function<bool(std::string_view)>& into) {
