@@ -64,6 +64,7 @@ struct Bounds {
     milliseconds  opens { std::chrono::seconds{10} }, answers { std::chrono::seconds{30} };
     milliseconds  again { std::chrono::minutes{1} }, seldom { std::chrono::hours{1} };    // a letter nobody took: doubling to
     milliseconds  looks { std::chrono::minutes{1} };                                      // between looks at what is over
+    milliseconds  settles { std::chrono::minutes{10} };                                   // after a start, and after the clock was set, nothing is over for so long
 };
 
 class Ferry {
@@ -681,7 +682,7 @@ struct Ferry::Impl {
         const bool node  = known && known->card().keys.subject() == openself::Subject::node;
         const auto offer = [&](const std::string& at) {
             if (away.contains(at)) return false;
-            const auto answer = question(at, {{"put", letter.line()}}, letter.bytes);
+            const auto answer = question(at, {{"put", letter.line_at(system.now())}}, letter.bytes);
             if (!answer) {
                 away.insert(at);
                 if (why.why.empty() || why.why == no::away) why = {at, std::string{is_by_clock(at) ? no::clock : no::away}};
@@ -724,7 +725,8 @@ struct Ferry::Impl {
                 from   = out.from(name, digest);
             }
             Ferry::Why why;
-            const bool done = !letter || carry(*letter, from, away, why);
+            // One whose time is over stays until that is certain (`Bounds::settles`); one that does not read is of no use.
+            const bool done = letter ? carry(*letter, from, away, why) : !out.one(name, digest, 0);
             const std::scoped_lock held{lock};
             const auto key = std::format("{}/{}", name, digest);
             if (done) {
@@ -750,6 +752,7 @@ struct Ferry::Impl {
         }
         auto minute = Clock::now();
         auto here   = system.now();    // at `minute`
+        auto settled = minute + bounds.settles;
         for (;;) {
             const auto inboxes = system.inbox();
             std::vector<Letter> ended;
@@ -771,20 +774,26 @@ struct Ferry::Impl {
                 for (const auto& at : inboxes)
                     if (at != self && waits_at.insert(at).second) crew.start([this, at] { wait_at(at); });
                 if (now - minute >= bounds.looks) {
-                    static_cast<void>(kept.forget_old(system.now()));
-                    for (auto& letter : out.forget_old(system.now())) {
-                        due.erase(std::format("{}/{}", letter.to, letter.digest()));
-                        ended.push_back(std::move(letter));
+                    // The clock went on while this program did not, or was set: the computer slept, and may be somewhere else. On some
+                    // systems both clocks go on then, and this comes late.
+                    const auto then    = std::exchange(here, system.now());
+                    const auto went    = std::chrono::duration_cast<milliseconds>(now - minute);
+                    const bool is_anew = std::chrono::abs(milliseconds{here - then} - went) > kSlept || went > bounds.looks + kSlept;
+                    if (is_anew) settled = now + bounds.settles;
+                    if (now >= settled) {
+                        static_cast<void>(kept.forget_old(here));
+                        for (auto& letter : out.forget_old(here)) {
+                            due.erase(std::format("{}/{}", letter.to, letter.digest()));
+                            ended.push_back(std::move(letter));
+                        }
                     }
                     std::erase_if(due, [&](const auto& one) { return !out.holds(one.first.substr(0, one.first.find('/')), one.first.substr(one.first.find('/') + 1)); });
                     std::erase_if(asks, [&](const auto& one) { return one.second.use_count() == 1 && now - one.second->used > kIdle; });
                     std::erase_if(passed_on, [&](const auto& one) { return now - one.second.first > kIdle; });
                     held.unlock();
-                    static_cast<void>(contacts.lived(std::chrono::duration_cast<milliseconds>(now - minute)));
+                    static_cast<void>(contacts.lived(std::min<milliseconds>(went, bounds.looks + kSlept)));    // asleep it was not there
                     contacts.save();
-                    // The clock went on while this program did not: the computer slept, and may be somewhere else.
-                    const auto then = std::exchange(here, system.now());
-                    if (std::chrono::abs(milliseconds{here - then} - std::chrono::duration_cast<milliseconds>(now - minute)) > kSlept) wakes_up();
+                    if (is_anew) wakes_up();
                     minute = now;
                     held.lock();
                 }
@@ -1048,7 +1057,7 @@ struct Ferry::Impl {
         }
         wakes.notify_all();
         if (!lines.say({{"letters", all.size()}})) return false;
-        return std::ranges::all_of(all, [&](const Letter& letter) { return lines.say(letter.line()) && lines.write(letter.bytes); });
+        return std::ranges::all_of(all, [&](const Letter& letter) { return lines.say(letter.line_at(now)) && lines.write(letter.bytes); });
     }
 
     // Of one name only, and never whom else it knows. One that does not want to be introduced is as one that is not known.

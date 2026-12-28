@@ -15,6 +15,7 @@ struct Letter {
     std::string   bytes;    // of one that is here whole
 
     Json          line() const;
+    Json          line_at(std::int64_t now) const;    // as another node is told it: nobody takes one that is to be kept for longer than others
     std::string   digest() const { return oself::sha256(bytes); }
 };
 // The line of one: who it is to, and how many bytes follow.
@@ -88,6 +89,12 @@ std::optional<std::string> file_text(const std::filesystem::path& file) {
 }  // namespace
 
 Json Letter::line() const { return {{"v", openferry::version}, {"to", to}, {"until", until}, {"key", key}, {"size", size}}; }
+
+Json Letter::line_at(std::int64_t now) const {
+    auto out     = line();
+    out["until"] = std::min<std::int64_t>(until, now + openferry::kept.count());
+    return out;
+}
 
 Result<Letter> read_letter(std::string_view line, std::int64_t now) {
     const auto is = oself::read_object(line);
@@ -197,11 +204,8 @@ std::optional<Letter> Post::read(const std::filesystem::path& at, std::int64_t n
     if (end == std::string::npos) return std::nullopt;
     const auto line   = std::string_view{*text}.substr(0, end);
     auto       letter = read_letter(line, now);
-    // It was good when it came: the clock was ahead then, and it is kept for no longer than another.
-    if (!letter && letter.error() == Fault::late) {
-        letter = read_letter(line, oself::number_in(oself::read_object(line), "until").value_or(0));
-        if (letter) letter->until = now + openferry::kept.count();
-    }
+    // It was good when it came: one of the two times is wrong, and nobody knows which. What it says of itself stays as it is here.
+    if (!letter && letter.error() == Fault::late) letter = read_letter(line, oself::number_in(oself::read_object(line), "until").value_or(0));
     if (!letter) return std::nullopt;
     letter->bytes = text->substr(end + 1);
     return letter->bytes.size() == letter->size ? std::optional{std::move(*letter)} : std::nullopt;
@@ -243,8 +247,6 @@ void Post::drop(std::string_view name, std::string_view digest) {
 
 std::vector<Letter> Post::forget_old(std::int64_t now) {
     std::vector<Letter> out;
-    for (const auto& name : names())
-        for (auto& is : by_.at(name)) is.until = std::min<std::int64_t>(is.until, now + (openferry::kept + openferry::apart).count());
     for (const auto& name : names())
         for (const auto one : std::vector{by_.at(name)}) {
             if (one.until > now) continue;

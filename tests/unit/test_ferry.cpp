@@ -127,7 +127,7 @@ public:
         }
         ferry.reset();
     }
-    static oferry::Bounds quick() { return {.opens = 5s, .answers = 5s, .again = 100ms, .seldom = 400ms, .looks = 1s}; }
+    static oferry::Bounds quick() { return {.opens = 5s, .answers = 5s, .again = 100ms, .seldom = 400ms, .looks = 1s, .settles = 0ms}; }
 
     // The card of somebody, and of the nodes of their inbox, lay beside a work.
     void meets(Computer& other, bool agent_too = true) {
@@ -489,6 +489,31 @@ UTest Ferry__AClockThatIsWrongIsSaid{"Ferry.AClockThatIsWrongIsSaid", clause{"OF
         expect(eventually([&] { return lap.ferry->stands().inboxes.size() == 1; }));
         expect(eventually([&] { return hub.count("early") == 1; })) << "what was written while the clock was wrong goes as well";
         expect(lap.ferry->stands().clocks.empty() && hub.ferry->stands().clocks.empty());
+    }
+}};
+
+// A computer that starts with a wrong clock, and has it set a moment later, loses no letter: neither those of others nor its own.
+UTest Ferry__AClockThatIsSetLosesNoLetter{"Ferry.AClockThatIsSetLosesNoLetter", clause{"OFERRY-LETTERS"}, [] {
+    for (const milliseconds by : {milliseconds{24h * 30}, milliseconds{-24h * 30}}) {
+        World    world;
+        Computer lap{world, "lap"}, hub{world, "hub"}, far{world, "far"};
+        lap.inboxes = {hub.is.name()};
+        hub.takes_for = {lap.agent.name()};
+        auto bounds = Computer::quick();
+        bounds.settles = 4s;
+        hub.there(bounds), far.there(), lap.there();
+        far.meets(hub), far.meets(lap), hub.meets(lap), lap.meets(hub);
+        lap.away();
+        expect(far.write(lap.agent.name(), "for later", false) && eventually([&] { return hub.ferry->stands().kept == 1; }));
+        expect(hub.write(lap.agent.name(), "of the one that keeps it", false));
+        hub.away();
+        hub.sleeps(by);
+        hub.there(bounds);
+        std::this_thread::sleep_for(2500ms);    // it looked twice at what is over
+        hub.sleeps(-by);
+        std::this_thread::sleep_for(1500ms);
+        lap.there();
+        expect(eventually([&] { return lap.count("for later") == 1 && lap.count("of the one that keeps it") == 1; })) << by << lap.count("for later") << lap.count("of the one that keeps it");
     }
 }};
 
