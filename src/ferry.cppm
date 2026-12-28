@@ -62,7 +62,9 @@ struct Bounds {
     std::uint64_t room { openferry::room };
     std::size_t   paths { 256 };                                       // that others opened, at a time; a quarter of them by one
     milliseconds  opens { std::chrono::seconds{10} }, answers { std::chrono::seconds{30} };
-    milliseconds  again { std::chrono::minutes{1} }, seldom { std::chrono::hours{1} };    // a letter nobody took: doubling to
+    // A letter nobody took is tried again, doubling to `seldom`: soon at first, for a node that was met a moment ago may not have been told
+    // yet for whom it is to keep some.
+    milliseconds  again { std::chrono::seconds{2} }, seldom { std::chrono::hours{1} };
     milliseconds  looks { std::chrono::minutes{1} };                                      // between looks at what is over
     milliseconds  settles { std::chrono::minutes{10} };                                   // after a start, and after the clock was set, nothing is over for so long
 };
@@ -736,6 +738,7 @@ struct Ferry::Impl {
                 it->second.rest = std::clamp(it->second.rest * 2, bounds.again, bounds.seldom);
                 it->second.next = Clock::now() + it->second.rest;
                 it->second.why  = std::move(why);
+                ++changes;    // whoever starts what is due has reckoned without this one
             }
         }
         const std::scoped_lock held{lock};
