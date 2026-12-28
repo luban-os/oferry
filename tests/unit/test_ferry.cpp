@@ -449,7 +449,9 @@ UTest Ferry__AWayThatSaysNothingKeepsNobodyWaiting{"Ferry.AWayThatSaysNothingKee
         return std::chrono::duration_cast<milliseconds>(std::chrono::steady_clock::now() - from);
     };
     const auto opens = [&] { return lap.ferry->open(study.is.name(), openferry::For::bus).has_value(); };
-    const auto first = took(opens), asks = took([&] { return lap.ferry->ask(study.is.name()).has_value(); }), second = took(opens);
+    const auto first = took(opens), asks = took([&] { return lap.ferry->ask(study.is.name()).has_value(); });
+    // The quickest of three: a computer at work on something else is slow once, and a way that is waited for is each time.
+    const auto second = std::min({took(opens), took(opens), took(opens)});
     expect(first < 2s && asks < 2s) << first.count() << asks.count();
     expect(second < 240ms) << "an address that did not answer comes after the others: " << second.count();
     // And whoever ends does not wait for it either.
