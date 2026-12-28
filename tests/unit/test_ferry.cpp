@@ -276,6 +276,22 @@ UTest Ferry__WhoeverIsAwayFindsTheirLetters{"Ferry.WhoeverIsAwayFindsTheirLetter
     expect(eventually([&] { return office.ferry->stands().kept == 0; }));
 }};
 
+// Nobody says that somebody is there now: the letter is tried again when its time has come, and not when all is looked at.
+UTest Ferry__ALetterIsTriedAgainInItsTime{"Ferry.ALetterIsTriedAgainInItsTime", clause{"OFERRY-LETTERS"}, [] {
+    World    world;
+    Computer a{world, "a"}, b{world, "b"};
+    auto     bounds = Computer::quick();
+    bounds.looks    = 1min;
+    a.there(bounds), b.there(bounds);
+    a.meets(b);
+    b.away();
+    expect(a.write(b.agent.name(), "later", false));
+    std::this_thread::sleep_for(500ms);
+    expect(eq(b.count("later"), 0uz) && eq(a.ferry->stands().waiting, 1uz));
+    b.there(bounds);
+    expect(eventually([&] { return b.count("later") == 1; }));
+}};
+
 UTest Ferry__WhatWasBegunGoesOn{"Ferry.WhatWasBegunGoesOn", clause{"OFERRY-LETTERS"}, [] {
     World    world;
     Computer a{world, "a"}, b{world, "b"};
