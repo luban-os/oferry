@@ -284,6 +284,36 @@ UTest Contacts__AreBoundedAndForgotten{"Contacts.AreBoundedAndForgotten", clause
     std::filesystem::remove_all(root);
 }};
 
+// A file that is written again and not asked to last may hold nothing but zeros after a loss of power: a card is not
+// written again for what passes with whoever's it is, and what may be lost lies beside the cards.
+UTest Contacts__ACardIsNotWrittenForWhatPassed{"Contacts.ACardIsNotWrittenForWhatPassed", clause{"OFERRY-CONTACTS"}, [] {
+    const auto root = std::filesystem::temp_directory_path() / std::format("oferry-cards-{:x}", std::random_device{}());
+    const Node one{"one"}, two{"two"};
+    std::filesystem::file_time_type written;
+    {
+        oferry::Contacts contacts{root, 20, 5};
+        for (const auto* it : {&one, &two}) expect(contacts.take(it->card, kNow).has_value());
+        std::filesystem::last_write_time(root / one.name(), std::filesystem::file_time_type::clock::now() - 24h);
+        written = std::filesystem::last_write_time(root / one.name());
+        static_cast<void>(contacts.lived(1h));
+        contacts.passed(two.name());
+        contacts.save();
+        static_cast<void>(contacts.lived(1h));
+        contacts.passed(one.name());
+    }
+    expect(std::filesystem::last_write_time(root / one.name()) == written) << "its file is as it was";
+    expect(eq(oferry::Contacts{root, 20, 5}.nodes(1), std::vector{one.name()})) << "something passed with it last";
+    // What lies beside them after a loss of power: half of it, nothing, or zeros.
+    for (const std::uintmax_t left : {3, 0, 64}) {
+        std::filesystem::resize_file(root / "lived", left == 64 ? 0 : left);
+        std::filesystem::resize_file(root / "lived", left);
+        oferry::Contacts contacts{root, 20, 5};
+        expect(eq(contacts.size(), 2uz) && contacts.find(one.name()) && contacts.find(two.name()));
+        expect(contacts.lived(std::chrono::days{89}).empty()) << "nobody is forgotten for it";
+    }
+    std::filesystem::remove_all(root);
+}};
+
 // Two on one computer cannot both be at the port, so what is sent and what is heard are one.
 UTest Link__OnlyItsDomainCanTellWhoItIs{"Link.OnlyItsDomainCanTellWhoItIs", clause{"OFERRY-LINK"}, [] {
     const auto ours = seed("domain"), theirs = seed("another");
