@@ -47,6 +47,11 @@ private:
     Why         why_ { Why::none };
 };
 
+// What another said, who may say anything: what is no `true` is none, and what is no text is empty. (`Json::value` ends the program where a
+// member is there and of another kind.)
+bool        is_so(const Json& said, const char* name);
+std::string word_in(const Json& said, const char* name);
+
 // The two ends of one inside a program.
 std::pair<Way, Way> two_ends();
 // What comes from each goes to the other, until one of them ends: both have ended then.
@@ -178,6 +183,12 @@ std::optional<Json> Lines::object(milliseconds most) {
     why_ = Why::ended;    // whoever says something else is not listened to
     return std::nullopt;
 }
+
+bool is_so(const Json& said, const char* name) {
+    const auto it = said.is_object() ? said.find(name) : said.end();
+    return it != said.end() && it->is_boolean() && it->get<bool>();
+}
+std::string word_in(const Json& said, const char* name) { return said.is_object() ? oself::text_in(said, name).value_or("") : std::string{}; }
 
 bool Lines::say(const Json& line) { return of_->write(line.dump(-1, ' ', false, Json::error_handler_t::replace) + "\n"); }
 

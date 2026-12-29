@@ -6,6 +6,7 @@ export module luban.oferry.ferry;
 import std;
 export import luban.oferry.contacts;
 export import luban.oferry.letters;
+export import luban.oferry.pairing;
 export import luban.oferry.tcp;
 
 export namespace luban::oferry {
@@ -78,9 +79,14 @@ public:
     void                                    came(Way raw);
     // Where one of the domain says that it listens (`Link`).
     void                                    heard(std::string at);
-    // Whether a node of the domain was found nowhere yet; and those that were found on the link.
+    // Whether a node of the domain was found nowhere yet; and those that were found on the link, or where a person said, also before a start.
     bool                                    lacks() const;
     std::vector<std::string>                nearby() const;
+
+    // This node pairs from now on, or no more: what was before is ended. And somebody listens there who may be the other: one who said so on
+    // the link, or one whose address a person `gave`: that is gone to again until something is settled there, for the other may begin later.
+    void                                    pairs(std::shared_ptr<Pairing> pairing);
+    void                                    meets(std::string at, bool gave = false);
 
     // The newest card of somebody, asked for where they can be; nothing: they are not known, and nobody asked knew them.
     std::optional<oself::Known>             ask(std::string_view name);
@@ -135,6 +141,7 @@ constexpr std::size_t kCarriers = 16;
 constexpr auto        kIdle = std::chrono::seconds{60};
 constexpr auto        kCold = std::chrono::seconds{60};     // an address that did not answer is tried after the others for so long
 constexpr auto        kSoon = std::chrono::seconds{3};      // over a path that was open already: it may have gone with the network it was on
+constexpr auto        kMeetsAgain = std::chrono::seconds{1};    // between two goes at an address a person gave
 constexpr auto        kSeeks = std::chrono::seconds{2};     // one that is asked for on the link answers within this, or is not there
 constexpr auto        kClocks = std::chrono::minutes{10};   // so long a node whose clock was another is known by that: who waits asks more often
 constexpr auto        kSlept = std::chrono::seconds{30};    // the clock went on by so much more than this program did, or by less: it was set
@@ -199,7 +206,8 @@ public:
         if (closed_) return false;
         auto over = std::make_shared<std::atomic<bool>>(false);
         all_.push_back({over, std::jthread{[over, does = std::move(does)] {
-            does();
+            // Each is about one other, who may be a stranger: what cannot be gone on with there ends that, and not the program.
+            try { does(); } catch (const std::exception&) {}
             over->store(true);
         }}});
         return true;
@@ -249,7 +257,7 @@ struct Due {
 
 Json yes() { return {{"ok", true}}; }
 Json refuses(std::string_view why) { return {{"no", why}}; }
-bool is_yes(const std::optional<Json>& answer) { return answer && answer->value("ok", false); }
+bool is_yes(const std::optional<Json>& answer) { return answer && is_so(*answer, "ok"); }
 
 std::string some_id() {
     oself::ready();
@@ -301,6 +309,8 @@ struct Ferry::Impl {
     std::map<std::string, std::pair<milliseconds, Clock::time_point>, std::less<>> clocks;    // the nodes whose are another, by how much, and when that was seen
     std::set<std::string>                waits_at, waiting;                    // inboxes: seen to; where the wait stands
     std::uint64_t                        changes { 0 };
+    std::shared_ptr<Pairing>             pairing;
+    std::map<std::string, std::shared_ptr<Pairing>> meeting;                    // where a path to pair by is being opened, or stands, and for which
 
     std::stop_source                     ends;
     Crew                                 crew;
@@ -316,6 +326,7 @@ struct Ferry::Impl {
         {
             const std::scoped_lock held{lock};
             over = true;
+            if (pairing) pairing->end();
             for (auto& m : meetings | std::views::values) {
                 const std::scoped_lock its{m->lock};
                 m->over = true;
@@ -378,7 +389,7 @@ struct Ferry::Impl {
         return std::unexpected(race->whys.empty() ? std::move(why) : std::move(race->whys.back()));
     }
 
-    // Where a node is found: on this link, and where its card says.
+    // Where a node is found: on this link, where its card says, and where it was found last.
     std::vector<At> places(std::string_view node) {
         std::vector<At> out;
         {
@@ -389,6 +400,7 @@ struct Ferry::Impl {
             if (const auto reach = read_reach(known->card().statement.body, system.now()))
                 for (const auto& at : reach->at)
                     if (std::ranges::none_of(out, [&](const At& one) { return one.by == at.by && one.to == at.to; }) && std::ranges::any_of(makers, [&](const auto& m) { return m->by() == at.by; })) out.push_back(at);
+        if (const auto last = contacts.where(node); !last.empty() && std::ranges::none_of(out, [&](const At& one) { return one.by == "tcp" && one.to == last; })) out.push_back({"tcp", last});
         return out;
     }
     bool is_cold(const std::string& at) {
@@ -521,9 +533,9 @@ struct Ferry::Impl {
         Json  first {{"for", openferry::name_of(what)}};
         first.update(more);
         const auto answer = lines.say(first) ? lines.object(bounds.answers) : std::nullopt;
-        if (const auto theirs = answer && answer->value("no", std::string{}) == no::clock ? oself::number_in(*answer, "now") : std::nullopt)
+        if (const auto theirs = answer && word_in(*answer, "no") == no::clock ? oself::number_in(*answer, "now") : std::nullopt)
             return std::unexpected(has_another_clock({{}, node, milliseconds{*theirs - system.now()}}));
-        if (!is_yes(answer)) return std::unexpected(answer ? answer->value("no", std::string{"it refuses"}) : std::string{"it did not answer"});
+        if (!is_yes(answer)) return std::unexpected(answer ? oself::text_in(*answer, "no").value_or("it refuses") : std::string{"it did not answer"});
         return lines.rest();
     }
 
@@ -690,12 +702,12 @@ struct Ferry::Impl {
                 if (why.why.empty() || why.why == no::away) why = {at, std::string{is_by_clock(at) ? no::clock : no::away}};
                 return false;
             }
-            if (answer->value("took", false)) {
+            if (is_so(*answer, "took")) {
                 contacts.passed(letter.to);
                 if (own) system.went(letter, at);
                 return true;
             }
-            if (const auto no = answer->value("no", std::string{}); no != no::key) {
+            if (const auto no = word_in(*answer, "no"); no != no::key) {
                 why = {at, no};
                 return false;
             }
@@ -964,10 +976,19 @@ struct Ferry::Impl {
             case openferry::For::relay: return relays(lines, peer, oself::text_in(first, "to").value_or(""));
             case openferry::For::relayed: return meets(lines, peer, oself::text_in(first, "id").value_or(""));
             case openferry::For::content: return contents(lines, peer);
+            case openferry::For::pair:
+                if (const auto with = pairs_now(); !with) static_cast<void>(lines.say(refuses(no::unknown)));
+                else return with->answers(lines, peer, first);
+                return;
             case openferry::For::bus:
                 if (const auto takes = system.bus(peer); !takes) static_cast<void>(lines.say(refuses(no::unknown)));
                 else if (lines.say(yes())) takes(lines.rest());
         }
+    }
+
+    std::shared_ptr<Pairing> pairs_now() const {
+        const std::scoped_lock held{lock};
+        return pairing && !pairing->over() ? pairing : nullptr;
     }
 
     void letters(Lines& lines, const std::string& peer) {
@@ -1202,9 +1223,66 @@ void Ferry::heard(std::string at) {
             for (auto& one : of.due | std::views::values) one = {};
         }
         of.met((*path)->peer());
+        of.contacts.found((*path)->name(), at);
         of.wakes.notify_all();
         of.system.found((*path)->name());
     });
+}
+
+void Ferry::pairs(std::shared_ptr<Pairing> pairing) {
+    const auto before = [&] {
+        const std::scoped_lock held{impl_->lock};
+        return std::exchange(impl_->pairing, std::move(pairing));
+    }();
+    if (before) before->end();
+}
+
+void Ferry::meets(std::string at, bool gave) {
+    auto&      of   = *impl_;
+    const auto with = of.pairs_now();
+    if (!with) return;
+    if (const std::scoped_lock held{of.lock}; std::exchange(of.meeting[at], with) == with) return;    // one for the pairing before is about to end
+    const auto done = [&of, at, with] {
+        const std::scoped_lock held{of.lock};
+        if (const auto it = of.meeting.find(at); it != of.meeting.end() && it->second == with) of.meeting.erase(it);
+    };
+    // Once; and whether it may be done again.
+    const auto goes_there = [&of, at, with] {
+        const auto maker = std::ranges::find(of.makers, std::string_view{"tcp"}, [](const auto& m) { return m->by(); });
+        auto       way   = maker == of.makers.end() ? std::unexpected(std::string{}) : (*maker)->reach(at, of.bounds.opens, of.ends.get_token());
+        if (!way) return true;
+        // Whoever it is, unless a line says who.
+        const auto wanted = [&](const oself::Card& is) { return is.name() != of.self && (!with->reads() || with->reads()->node == is.name()); };
+        auto       path   = open_path(of.seen(std::move(*way)), of.proof, wanted, of.system.now(), of.bounds.opens);
+        if (!path) return static_cast<void>(of.has_another_clock(path.error())), true;
+        const auto is   = (*path)->peer();
+        const auto peer = is.name();
+        {
+            const std::scoped_lock held{of.lock};
+            of.near.insert_or_assign(peer, at);    // what follows from an agreement goes there
+        }
+        Lines      lines{std::move(*path)};
+        const bool again = with->opens(lines, peer);
+        const auto all   = with->others();
+        if (std::ranges::any_of(all, [&](const Pairing::Other& one) { return one.node == peer && one.here && one.there; })) {
+            of.met(is);
+            of.contacts.found(peer, at);
+        } else {
+            const std::scoped_lock held{of.lock};
+            if (const auto it = of.near.find(peer); it != of.near.end() && it->second == at) of.near.erase(it);
+        }
+        return again;
+    };
+    const bool goes = of.crew.start([&of, with, gave, done, goes_there] {
+        const auto waits = [&] {
+            for (const auto until = Clock::now() + kMeetsAgain; Clock::now() < until; std::this_thread::sleep_for(milliseconds{50}))
+                if (of.ends.stop_requested() || with->over()) return false;
+            return true;
+        };
+        while (goes_there() && gave && waits()) {}
+        done();
+    });
+    if (!goes) done();
 }
 
 bool Ferry::lacks() const {
@@ -1222,8 +1300,12 @@ bool Ferry::lacks() const {
     return false;
 }
 std::vector<std::string> Ferry::nearby() const {
-    const std::scoped_lock held{impl_->lock};
-    return impl_->near | std::views::keys | std::ranges::to<std::vector>();
+    const auto               nodes = impl_->system.domain().nodes;
+    const std::scoped_lock   held{impl_->lock};
+    std::vector<std::string> out = impl_->near | std::views::keys | std::ranges::to<std::vector>();
+    for (const auto& node : nodes)
+        if (node != impl_->self && !impl_->near.contains(node) && !impl_->contacts.where(node).empty()) out.push_back(node);
+    return out;
 }
 
 std::optional<oself::Known> Ferry::ask(std::string_view name) {

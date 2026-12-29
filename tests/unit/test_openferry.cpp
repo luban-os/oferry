@@ -43,6 +43,13 @@ public:
     }
     std::string says(std::span<const unsigned char, 32> secret, openferry::LinkSaid what, std::span<const unsigned char, 8> random) override { return oferry::says(bytes(secret), what, random); }
     std::optional<openferry::LinkSaid> hears(std::span<const unsigned char, 32> secret, std::string_view datagram) override { return oferry::hears(bytes(secret), datagram); }
+    std::optional<std::uint16_t> pairs(std::string_view datagram) override { return oferry::hears_it_pairs(datagram); }
+    std::string digits(std::string_view one, std::string_view its, std::string_view other, std::string_view others) override { return oferry::digits(one, its, other, others); }
+    std::string by(std::span<const unsigned char, 16> secret, std::string_view opens, std::string_view made) override { return oferry::by_line(secret, opens, made); }
+    Result<openferry::conformance::Carried> line(std::string_view text, std::int64_t now) override {
+        return oferry::read_line(text, now).transform([](const auto& is) { return openferry::conformance::Carried{is.node, is.at, is.secret, is.until}; });
+    }
+    openferry::Stays stays(const openferry::Pairs& one, const openferry::Pairs& other) override { return openferry::stays(one, other); }
 
 private:
     static oself::Bytes32 bytes(std::span<const unsigned char, 32> of) {
@@ -331,7 +338,7 @@ UTest Link__OnlyItsDomainCanTellWhoItIs{"Link.OnlyItsDomainCanTellWhoItIs", clau
         oferry::Link::Finds      finds;
         std::vector<std::string> all() { const std::scoped_lock held{lock}; return heard; }
         oferry::Link             link(std::uint16_t listens, std::uint16_t port) {
-            return {listens, [this] { return finds; }, [this](std::string at) { const std::scoped_lock held{lock}; heard.push_back(std::move(at)); }, port};
+            return {listens, [this] { return finds; }, [this](std::string at, bool) { const std::scoped_lock held{lock}; heard.push_back(std::move(at)); }, port};
         }
     };
     const auto within = [](milliseconds most, auto holds) {
@@ -357,9 +364,9 @@ UTest Link__OneThatJoinsIsAnswered{"Link.OneThatJoinsIsAnswered", clause{"OFERRY
     std::atomic<bool>        lacks { false };
     const auto               port = static_cast<std::uint16_t>(20000 + std::random_device{}() % 20000);
     // What is at the port hears itself and the other. Of its own it takes nothing for another's; so what it answers is counted as sent.
-    oferry::Link study{7411, [&] { return oferry::Link::Finds{.secret = ours, .joins = false, .lacks = lacks}; }, [&](std::string at) { const std::scoped_lock held{lock}; heard.push_back(std::move(at)); }, port};
-    oferry::Link lap{0, [] { return oferry::Link::Finds{.secret = {}, .joins = true, .lacks = false}; }, [](std::string) {}, port};
-    oferry::Link nobody{0, [] { return oferry::Link::Finds{}; }, [](std::string) {}, port};
+    oferry::Link study{7411, [&] { return oferry::Link::Finds{.secret = ours, .joins = false, .lacks = lacks}; }, [&](std::string at, bool) { const std::scoped_lock held{lock}; heard.push_back(std::move(at)); }, port};
+    oferry::Link lap{0, [] { return oferry::Link::Finds{.secret = {}, .joins = true, .lacks = false}; }, [](std::string, bool) {}, port};
+    oferry::Link nobody{0, [] { return oferry::Link::Finds{}; }, [](std::string, bool) {}, port};
     if (!study.listening() || !lap.say(true)) skip("this system lets no program send to all, or has no link");
     expect(!nobody.say(true)) << "whoever has nobody to find says nothing";
     // Nobody is missing: it does not answer what it cannot tell, and may say of itself what it likes.
@@ -372,4 +379,24 @@ UTest Link__OneThatJoinsIsAnswered{"Link.OneThatJoinsIsAnswered", clause{"OFERRY
     expect(!study.say(true)) << "it answered just now";
     const std::scoped_lock held{lock};
     expect(heard.empty());
+}};
+
+// Two that pair find each other though neither knows anything of the other; one that does not pair hears nothing of it.
+UTest Link__ThoseThatPairHearEachOther{"Link.ThoseThatPairHearEachOther", clause{"OFERRY-LINK"}, clause{"OFERRY-PAIRING"}, [] {
+    std::mutex               lock;
+    std::vector<std::string> heard;
+    const auto               port = static_cast<std::uint16_t>(20000 + std::random_device{}() % 20000);
+    const auto               none = [] { return oferry::Link::Finds{}; };
+    oferry::Link study{7411, none, [&](std::string at, bool pairs) { const std::scoped_lock held{lock}; heard.push_back(at + (pairs ? " pairs" : "")); }, port};
+    oferry::Link lap{7499, none, [](std::string, bool) {}, port};
+    if (!study.listening()) skip("another program is at the port");
+    const auto all = [&] { const std::scoped_lock held{lock}; return heard; };
+    lap.pairs(true);
+    std::this_thread::sleep_for(openferry::pairs_again + 500ms);
+    expect(all().empty()) << "nobody is at the first one";
+    study.pairs(true);
+    const auto until = std::chrono::steady_clock::now() + 5s;
+    while (all().empty() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(20ms);
+    if (all().empty()) skip("what is sent to all does not come back to this computer");
+    expect(eq(all().size(), 1uz) && all().front().ends_with(":7499 pairs")) << all().front();
 }};

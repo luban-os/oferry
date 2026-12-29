@@ -695,6 +695,404 @@ UTest Ferry__OverTcpItIsTheSame{"Ferry.OverTcpItIsTheSame", clause{"OFERRY-MAKER
     expect(eq(a.ferry->contacts().size(), 2uz));
 }};
 
+namespace {
+
+using oferry::Pairing;
+using openferry::Stays;
+
+// What the ways of a door go through, and are lost with.
+struct Cable {
+    std::mutex                lock;
+    std::set<oferry::Stream*> all;
+    void lost() {
+        const std::scoped_lock held{lock};
+        for (auto* one : all) one->end();
+    }
+};
+class Through final : public oferry::Stream {
+public:
+    Through(oferry::Way of, Cable& cable) : of_(std::move(of)), cable_(cable) {
+        const std::scoped_lock held{cable_.lock};
+        cable_.all.insert(of_.get());
+    }
+    ~Through() override {
+        const std::scoped_lock held{cable_.lock};
+        cable_.all.erase(of_.get());
+    }
+    std::optional<std::size_t> read(std::span<char> into, milliseconds most) override { return of_->read(into, most); }
+    bool write(std::string_view bytes) override { return of_->write(bytes); }
+    void end() override { of_->end(); }
+
+private:
+    oferry::Way of_;
+    Cable&      cable_;
+};
+
+// Two computers at whose doors others can come in, and what a person does at each.
+struct Paired {
+    World                         world;
+    Computer                      study {world, "study"}, laptop {world, "laptop"};
+    Subject                       person {openself::Subject::person, "person"}, other {openself::Subject::person, "somebody else"};
+    std::unique_ptr<oferry::Door> study_door, laptop_door;
+    std::shared_ptr<Pairing>      here, there;
+
+    Paired() {
+        study.there(), laptop.there();
+        const auto door = [](Computer& of) { return *oferry::Door::open("127.0.0.1:0", [&of](oferry::Way way) { of.ferry->came(std::move(way)); }); };
+        study_door = door(study), laptop_door = door(laptop);
+    }
+    ~Paired() { study_door.reset(), laptop_door.reset(); }
+    std::string at_study() const { return std::format("127.0.0.1:{}", study_door->port()); }
+    std::string at_laptop() const { return std::format("127.0.0.1:{}", laptop_door->port()); }
+    void pair(Pairing::Is a, Pairing::Is b, std::optional<oferry::Line> line = {}, milliseconds most = 20s) {
+        a.node = study.is.name(), b.node = laptop.is.name();
+        here = std::make_shared<Pairing>(std::move(a), line, std::nullopt, most), there = std::make_shared<Pairing>(std::move(b), std::nullopt, line, most);
+        study.ferry->pairs(here), laptop.ferry->pairs(there);
+    }
+    // A path to the study by somebody who says what they like over it.
+    std::unique_ptr<oferry::Lines> by_hand(Computer& who) const {
+        oferry::Proof proof{who.is.name(), [&] { return who.card(who.is.name()); }, [&](oself::Statement s) { return who.sign(who.is.name(), std::move(s)); }};
+        auto          way = oferry::tcp()->reach(at_study(), 5s, {});
+        return std::make_unique<oferry::Lines>(std::move(*open_path(std::move(*way), proof, [](const auto&) { return true; }, now_ms(), 5s)));
+    }
+    // The card of a node that answers to its owner; and before it the owner's.
+    static std::string cards(Computer& of, Subject& owner, bool with_owner) {
+        const auto now  = now_ms();
+        const auto node = oself::write_card(of.is.line, {.n = ++of.is.n, .called = of.called, .answers = owner.name(), .introduce = false, .more = Json::object()}, now, std::chrono::days{30}, of.is.key)->text();
+        return with_owner ? oself::write_card(owner.line, {.n = ++owner.n, .called = "a person", .answers = {}, .introduce = false, .more = Json::object()}, now, std::chrono::days{30}, owner.key)->text() + node : node;
+    }
+};
+std::optional<Pairing::Other> one_at(const std::shared_ptr<Pairing>& p, const std::function<bool(const Pairing::Other&)>& is, milliseconds most = 5s) {
+    std::optional<Pairing::Other> out;
+    static_cast<void>(eventually([&] {
+        for (const auto& one : p->others())
+            if (is(one)) out = one;
+        return out.has_value();
+    }, most));
+    return out;
+}
+constexpr auto kAnybody = [](const Pairing::Other&) { return true; };
+constexpr auto kBoth    = [](const Pairing::Other& o) { return o.here && o.there; };
+constexpr auto kCards   = [](const Pairing::Other& o) { return !o.cards.empty(); };
+
+}  // namespace
+
+UTest Pairing__TwoBecomeOneOwnersWhereBothPersonsSaySo{"Pairing.TwoBecomeOneOwnersWhereBothPersonsSaySo", clause{"OFERRY-PAIRING"}, [] {
+    Paired two;
+    two.laptop.ferry->meets(two.at_study());    // which does not pair: it learns nothing
+    std::this_thread::sleep_for(200ms);
+    two.pair({.called = "study", .adds = true, .joins = false}, {.called = "laptop", .adds = true, .joins = true});
+    expect(two.there->others().empty());
+    two.laptop.ferry->meets(two.at_study()), two.study.ferry->meets(two.at_laptop());    // both at once
+    const auto a = one_at(two.here, kAnybody), b = one_at(two.there, kAnybody);
+    expect(fatal((a && b)));
+    expect(eq(a->digits.size(), 6uz) && eq(a->digits, b->digits) && eq(a->called, std::string{"laptop"}) && eq(b->node, two.study.is.name()));
+    expect(a->stays == Stays::one && b->stays == Stays::other);
+
+    // One of the two said so: nothing follows from it at the other but that.
+    const auto study = two.study.is.name(), laptop = two.laptop.is.name();
+    expect(!two.here->agrees(laptop, Stays::other, Paired::cards(two.study, two.person, true))) << "that is not what follows";
+    expect(two.here->agrees(laptop, Stays::one, Paired::cards(two.study, two.person, true)));
+    const auto told = one_at(two.there, [](const auto& o) { return o.there; });
+    expect((told && !told->here && told->cards.empty()));
+    expect(!one_at(two.here, [](const auto& o) { return o.there; }, 300ms));
+    expect(two.there->agrees(study, Stays::other, Paired::cards(two.laptop, two.other, false)));
+    const auto done = one_at(two.here, kCards);
+    expect(fatal((done && one_at(two.there, kBoth))));
+    expect(eq(oself::read_all(done->cards)->size(), 1uz));
+    // The one that is taken in goes by nothing before it was: it would be the node of an owner who does not know it.
+    expect(!one_at(two.there, kCards, 500ms));
+    two.there->added(study);
+    expect(!one_at(two.there, kCards, 300ms)) << "which is not its own to say";
+    two.here->added(laptop);
+    two.here->end();    // whoever took it in may be done before that is said
+    const auto done_there = one_at(two.there, kCards);
+    expect(one_at(two.here, [](const auto& o) { return o.told; }).has_value());
+    expect(fatal(done_there.has_value()));
+    expect(eq(oself::read_all(done_there->cards)->size(), 2uz));
+}};
+
+// What a person agreed to is what follows. Whoever says something else afterwards, over whichever path, has ended it.
+UTest Pairing__EachIsHeldToWhatItSaid{"Pairing.EachIsHeldToWhatItSaid", clause{"OFERRY-PAIRING"}, clause{"OFERRY-STRANGERS"}, [] {
+    Paired two;
+    two.pair({.called = "study", .adds = true, .joins = true}, {.adds = true, .joins = true});
+    Computer turns{two.world, "turns"};
+    turns.there();
+    const std::string number(64, 'a'), promised = oself::sha256(std::string(32, '\xaa'));
+    const auto comes = [&] {
+        auto lines = two.by_hand(turns);
+        expect(lines->say({{"for", "pair"}, {"promised", promised}}) && lines->object(5s).has_value());
+        return lines;
+    };
+    const auto says = [&](oferry::Lines& lines, bool adds, bool joins) {
+        expect(lines.say({{"number", number}, {"adds", adds}, {"joins", joins}, {"for", 5}, {"called", "turns"}}));
+        return lines.object(1s).has_value();
+    };
+    auto first = comes();
+    expect(says(*first, false, true));
+    const auto shown = one_at(two.here, kAnybody);
+    expect(fatal((shown && shown->stays == Stays::one)));
+    expect(two.here->agrees(turns.is.name(), Stays::one, Paired::cards(two.study, two.person, true)));
+    // The same words again are no other: a path may be lost.
+    auto again = comes();
+    expect(says(*again, false, true) && one_at(two.here, kAnybody).has_value());
+    auto turned = comes();
+    expect(!says(*turned, true, false)) << "it would have this one join it now";
+    expect(two.here->others().empty());
+    static_cast<void>(first->say({{"agrees", true}, {"stays", two.study.is.name()}, {"cards", Paired::cards(turns, two.other, true)}}));
+    expect(!one_at(two.here, kCards, 500ms));
+
+    // Two that agreed to different things agreed to nothing.
+    Paired differ;
+    differ.pair({.adds = true, .joins = false}, {.adds = true, .joins = false});
+    Computer other{differ.world, "other"};
+    other.there();
+    auto lines = differ.by_hand(other);
+    expect(lines->say({{"for", "pair"}, {"promised", promised}}) && lines->object(5s).has_value() && lines->say({{"number", number}, {"adds", false}, {"joins", true}, {"for", 5}, {"called", "other"}}) && lines->object(5s).has_value());
+    expect(one_at(differ.here, kAnybody).has_value() && differ.here->agrees(other.is.name(), Stays::one, Paired::cards(differ.study, differ.person, true)));
+    expect(lines->say({{"agrees", true}, {"stays", other.is.name()}, {"cards", Paired::cards(other, differ.other, false)}}));
+    expect(eventually([&] { return differ.here->others().empty(); }));
+}};
+
+// Nothing that somebody says ends more than the path it is said over.
+UTest Pairing__NonsenseEndsOnlyItself{"Pairing.NonsenseEndsOnlyItself", clause{"OFERRY-PAIRING"}, clause{"OFERRY-STRANGERS"}, [] {
+    Paired two;
+    two.pair({.adds = true, .joins = false}, {.adds = true, .joins = true});
+    const std::string number(64, 'a'), promised = oself::sha256(std::string(32, '\xaa'));
+    std::vector<std::unique_ptr<Computer>> all;
+    for (const auto& nonsense : {Json{{"agrees", "x"}}, Json{{"agrees", 1}, {"stays", 7}, {"cards", Json::array()}}, Json{{"agrees", true}, {"stays", nullptr}, {"cards", 5}}}) {
+        all.push_back(std::make_unique<Computer>(two.world, std::format("nonsense {}", all.size())));
+        all.back()->there();
+        auto lines = two.by_hand(*all.back());
+        expect(lines->say({{"for", "pair"}, {"promised", promised}}) && lines->object(5s).has_value() && lines->say({{"number", number}, {"adds", "yes"}, {"joins", 1}, {"for", "x"}, {"called", 5}}) && lines->object(5s).has_value());
+        expect(lines->say(nonsense));
+        static_cast<void>(lines->line(1s));
+    }
+    // And whoever is come to, and answers so.
+    auto odd = oferry::Door::open("127.0.0.1:0", [&](oferry::Way way) {
+        oferry::Proof proof{all[0]->is.name(), [&] { return all[0]->card(all[0]->is.name()); }, [&](oself::Statement s) { return all[0]->sign(all[0]->is.name(), std::move(s)); }};
+        auto path = answer_path(std::move(way), proof, now_ms(), 5s);
+        if (!path) return;
+        oferry::Lines lines{std::move(*path)};
+        for (const auto& answer : {Json{{"ok", 1}}, Json{{"no", 7}, {"now", "x"}}, Json{{"took", "x"}, {"no", Json::array()}}})
+            if (lines.object(1s)) static_cast<void>(lines.say(answer));
+    });
+    expect(fatal(odd.has_value()));
+    two.study.ferry->meets(std::format("127.0.0.1:{}", (*odd)->port()));
+    std::this_thread::sleep_for(300ms);
+    two.pair({.adds = true, .joins = false}, {.adds = true, .joins = true});
+    two.laptop.ferry->meets(two.at_study());
+    expect(one_at(two.here, kAnybody).has_value()) << "it goes on";
+}};
+
+// Whoever takes this one in may say so the moment both agreed.
+UTest Pairing__TakenInAtOnce{"Pairing.TakenInAtOnce", clause{"OFERRY-PAIRING"}, [] {
+    Paired two;
+    two.pair({.called = "study", .adds = true, .joins = true}, {.adds = true, .joins = true});
+    Computer quick{two.world, "quick"};
+    quick.there();
+    auto lines = two.by_hand(quick);
+    expect(lines->say({{"for", "pair"}, {"promised", oself::sha256(std::string(32, '\xaa'))}}) && lines->object(5s).has_value());
+    expect(lines->say({{"number", std::string(64, 'a')}, {"adds", true}, {"joins", false}, {"for", 5}, {"called", "quick"}}) && lines->object(5s).has_value());
+    expect(lines->say({{"agrees", true}, {"stays", quick.is.name()}, {"cards", Paired::cards(quick, two.person, true)}}));
+    expect(fatal(one_at(two.here, [](const auto& o) { return o.there; }).has_value()));
+    expect(two.here->agrees(quick.is.name(), Stays::other, Paired::cards(two.study, two.other, false)));
+    expect(lines->object(5s).has_value() && lines->say({{"added", true}}));
+    expect(one_at(two.here, kCards, 2s).has_value());
+}};
+
+// An address that a person gave is gone to until something is settled there: the other begins later, and a path is lost.
+UTest Pairing__AnAddressIsGoneToAgain{"Pairing.AnAddressIsGoneToAgain", clause{"OFERRY-PAIRING"}, [] {
+    Cable  cable;
+    Paired two;
+    two.study_door = *oferry::Door::open("127.0.0.1:0", [&](oferry::Way way) { two.study.ferry->came(std::make_unique<Through>(std::move(way), cable)); });
+    const auto pairs = [](Computer& of, bool joins) { return std::make_shared<Pairing>(Pairing::Is{.node = of.is.name(), .called = {}, .adds = true, .joins = joins}); };
+    two.there = pairs(two.laptop, true), two.laptop.ferry->pairs(two.there);
+    two.laptop.ferry->meets(two.at_study(), true);
+    std::this_thread::sleep_for(300ms);
+    expect(two.there->others().empty());
+    two.here = pairs(two.study, false), two.study.ferry->pairs(two.here);
+    const auto a = one_at(two.here, kAnybody), b = one_at(two.there, kAnybody);
+    expect(fatal((a && b)));
+    // The person of one said yes; then every path is lost, before the other did.
+    const auto study = two.study.is.name(), laptop = two.laptop.is.name();
+    expect(two.here->agrees(laptop, Stays::one, Paired::cards(two.study, two.person, true)));
+    expect(one_at(two.there, [](const auto& o) { return o.there; }).has_value());
+    cable.lost();
+    expect(two.there->agrees(study, Stays::other, Paired::cards(two.laptop, two.other, false)));
+    expect(one_at(two.here, kCards).has_value());
+    two.here->added(laptop);
+    expect(one_at(two.there, kCards).has_value());
+
+    // And no more once it is over with whoever is there.
+    Paired no;
+    no.pair({.adds = true, .joins = false}, {.adds = true, .joins = true});
+    no.laptop.ferry->meets(no.at_study(), true);
+    expect(fatal((one_at(no.here, kAnybody) && one_at(no.there, kAnybody))));
+    no.here->refuses(no.laptop.is.name());
+    std::this_thread::sleep_for(1500ms);
+    expect(no.here->others().empty());
+    no.laptop.ferry->pairs(nullptr);
+}};
+
+// Somebody who says yes when the other has given up says it to nobody.
+UTest Pairing__AYesThatComesLateIsNone{"Pairing.AYesThatComesLateIsNone", clause{"OFERRY-PAIRING"}, [] {
+    Paired two;
+    two.pair({.adds = true, .joins = false}, {.adds = true, .joins = true}, {}, 1500ms);
+    two.laptop.ferry->meets(two.at_study());
+    expect(fatal((one_at(two.here, kAnybody) && one_at(two.there, kAnybody))));
+    expect(two.here->agrees(two.laptop.is.name(), Stays::one, Paired::cards(two.study, two.person, true)) && one_at(two.there, [](const auto& o) { return o.there; }).has_value());
+    expect(eventually([&] { return two.here->over() && two.there->over(); }));
+    expect(!two.there->agrees(two.study.is.name(), Stays::other, Paired::cards(two.laptop, two.other, false)));
+    expect(!one_at(two.here, kCards, 300ms) && !one_at(two.there, kCards, 100ms));
+    // Both said it in time: then it goes on to its end, also where that is a little later.
+    Paired late;
+    late.pair({.adds = true, .joins = false}, {.adds = true, .joins = true}, {}, 1500ms);
+    late.laptop.ferry->meets(late.at_study());
+    expect(fatal((one_at(late.here, kAnybody) && one_at(late.there, kAnybody))));
+    expect(late.here->agrees(late.laptop.is.name(), Stays::one, Paired::cards(late.study, late.person, true)) && late.there->agrees(late.study.is.name(), Stays::other, Paired::cards(late.laptop, late.other, false)));
+    expect(one_at(late.here, kCards).has_value());
+    std::this_thread::sleep_for(1600ms);
+    expect(!late.here->over() && !late.there->over());
+    late.here->added(late.laptop.is.name());
+    expect(one_at(late.there, kCards).has_value());
+}};
+
+// An address that a person gave is not in the card of whoever listens there. It is known from then on, also after a start.
+UTest Pairing__WhereTheOtherWasFoundIsKept{"Pairing.WhereTheOtherWasFoundIsKept", clause{"OFERRY-PAIRING"}, clause{"OFERRY-CONTACTS"}, [] {
+    Paired two;
+    two.world.separate("laptop", "study"), two.world.separate("study", "laptop");    // by any way but the one that was given
+    two.pair({.called = "study", .adds = true, .joins = false}, {.called = "laptop", .adds = true, .joins = true});
+    two.laptop.ferry->meets(two.at_study());
+    const auto a = one_at(two.here, kAnybody), b = one_at(two.there, kAnybody);
+    expect(fatal((a && b)));
+    expect(two.here->agrees(two.laptop.is.name(), Stays::one, Paired::cards(two.study, two.person, true)));
+    expect(two.there->agrees(two.study.is.name(), Stays::other, Paired::cards(two.laptop, two.other, false)));
+    expect(fatal((one_at(two.here, kBoth) && one_at(two.there, kBoth))));
+    two.here->added(two.laptop.is.name());
+    expect(two.laptop.ferry->open(two.study.is.name(), openferry::For::letters).has_value());
+    expect(eventually([&] { return two.laptop.ferry->contacts().where(two.study.is.name()) == two.at_study(); }));
+    two.laptop.in_domain = {two.study.is.name(), two.laptop.is.name()};
+    two.laptop_door.reset(), two.laptop.away(), two.laptop.there();
+    expect(std::ranges::contains(two.laptop.ferry->nearby(), two.study.is.name())) << "one of its own that it can go to, where it is come to by nobody";
+    expect(two.laptop.ferry->open(two.study.is.name(), openferry::For::letters).has_value());
+
+    // Whoever was not agreed to is not looked for there.
+    Paired no;
+    no.world.separate("laptop", "study");
+    no.pair({.adds = true, .joins = true}, {.adds = true, .joins = true});
+    no.laptop.ferry->meets(no.at_study());
+    expect(one_at(no.there, kAnybody).has_value());
+    no.there->end();
+    expect(eventually([&] { return !no.laptop.ferry->open(no.study.is.name(), openferry::For::letters).has_value(); }));
+    expect(no.laptop.ferry->contacts().where(no.study.is.name()).empty());
+}};
+
+UTest Pairing__AnyOneOfItsWaysWillDo{"Pairing.AnyOneOfItsWaysWillDo", clause{"OFERRY-PAIRING"}, [] {
+    // The path is lost while the persons compare; over the next one it is the same number that was promised, and so the same digits.
+    Paired two;
+    two.pair({.adds = true, .joins = true}, {.adds = true, .joins = true});
+    two.laptop_door = *oferry::Door::open("127.0.0.1:0", [&](oferry::Way way) { two.laptop.ferry->came(std::move(way)); });
+    two.study.ferry->meets(two.at_laptop());
+    const auto first = one_at(two.here, kAnybody);
+    expect(fatal(first.has_value()));
+    two.laptop.ferry->pairs(nullptr);    // and all that it knew is gone there: another number is not what it promised
+    two.laptop.ferry->pairs(std::make_shared<Pairing>(Pairing::Is{.node = two.laptop.is.name(), .called = {}, .adds = true, .joins = true}));
+    std::this_thread::sleep_for(500ms);
+    two.study.ferry->meets(two.at_laptop());
+    std::this_thread::sleep_for(500ms);
+    const auto after = two.here->others();
+    expect(eq(after.size(), 1uz) && eq(after.front().digits, first->digits));
+
+    // A line that a person carried: nothing is compared, and it is good for one. Each person is asked all the same.
+    Paired by_line;
+    const auto line = oferry::new_line(by_line.study.is.name(), {by_line.at_study()}, now_ms());
+    const auto read = oferry::read_line(oferry::text_of(line), now_ms());
+    expect(fatal(read.has_value()));
+    expect(eq(read->secret, line.secret) && read->at == line.at);
+    by_line.pair({.called = "study", .adds = true, .joins = true}, {.called = "laptop", .adds = true, .joins = true}, line);
+    by_line.laptop.ferry->meets(line.at.front());
+    const auto a = one_at(by_line.here, kAnybody), b = one_at(by_line.there, kAnybody);
+    expect(fatal((a && b)));
+    expect(a->digits.empty() && b->digits.empty() && a->lined && b->lined && !a->here && !b->here && a->called == "laptop");
+    Computer third{by_line.world, "third"};
+    third.there();
+    const auto thirds = std::make_shared<Pairing>(Pairing::Is{.node = third.is.name(), .called = "third", .adds = true, .joins = true}, std::nullopt, line);
+    third.ferry->pairs(thirds), third.ferry->meets(line.at.front());
+    std::this_thread::sleep_for(500ms);
+    expect(thirds->others().empty() && by_line.here->others().size() == 1);
+}};
+
+// Somebody who is at the address of each, and shows each a name of its own: the digits are not the same, and it is held to the number it
+// promised before it knew.
+UTest Pairing__WhoeverIsInBetweenIsSeen{"Pairing.WhoeverIsInBetweenIsSeen", clause{"OFERRY-PAIRING"}, clause{"OFERRY-STRANGERS"}, [] {
+    Paired   two;
+    Computer between{two.world, "between"};
+    between.there();
+    two.pair({.called = "study", .adds = true, .joins = true}, {.called = "laptop", .adds = true, .joins = true});
+    const auto to_study = std::make_shared<Pairing>(Pairing::Is{.node = between.is.name(), .called = "laptop", .adds = true, .joins = true});
+    between.ferry->pairs(to_study);
+    between.ferry->meets(two.at_study()), between.ferry->meets(two.at_laptop());
+    const auto a = one_at(two.here, kAnybody), b = one_at(two.there, kAnybody);
+    expect(fatal((a && b)));
+    expect(a->digits != b->digits) << "but once in a million";
+    // Its cards are its own: those of another it cannot give.
+    expect(two.here->agrees(between.is.name(), a->stays, Paired::cards(two.study, two.person, a->stays == Stays::one)));
+    expect(to_study->agrees(two.study.is.name(), a->stays == Stays::one ? Stays::other : Stays::one, Paired::cards(two.laptop, two.other, a->stays == Stays::other)));
+    expect(!one_at(two.here, [](const auto& o) { return o.there; }, 500ms));
+    two.here->refuses(between.is.name());
+    expect(two.here->others().empty());
+
+    // By hand: a number that was not promised, a promise that is none, too many of them, and what is said out of turn.
+    Paired strangers;
+    strangers.pair({.adds = true, .joins = true}, {.adds = true, .joins = true});
+    std::vector<std::unique_ptr<Computer>> all;
+    const auto says = [&](Computer& who, const std::string& promised, const std::string& number) -> std::pair<std::string, bool> {
+        oferry::Proof proof{who.is.name(), [&] { return who.card(who.is.name()); }, [&](oself::Statement s) { return who.sign(who.is.name(), std::move(s)); }};
+        auto          way  = oferry::tcp()->reach(strangers.at_study(), 5s, {});
+        auto          path = open_path(std::move(*way), proof, [](const auto&) { return true; }, now_ms(), 5s);
+        oferry::Lines lines{std::move(*path)};
+        static_cast<void>(lines.say({{"for", "pair"}, {"promised", promised}}));
+        const auto answer = lines.object(5s);
+        if (!answer || !answer->value("ok", false)) return {answer ? answer->value("no", std::string{}) : std::string{}, false};
+        static_cast<void>(lines.say({{"number", number}, {"adds", 1}, {"joins", "yes"}, {"for", -5}, {"called", std::string(1000, 'x')}}));
+        return {"ok", lines.object(1s).has_value()};
+    };
+    const std::string number(64, 'a'), wrong(64, 'b'), promised = oself::sha256(std::string(32, '\xaa'));
+    for (const auto* name : {"one", "two", "three", "four"}) all.push_back(std::make_unique<Computer>(two.world, name)), all.back()->there();
+    expect(eq(says(*all[0], promised, wrong), std::pair{std::string{"ok"}, false}));
+    expect(strangers.here->others().empty());
+    expect(eq(says(*all[0], promised, number), std::pair{std::string{"ok"}, true}));
+    expect(eq(says(*all[0], oself::sha256("another"), number).first, std::string{"unknown"})) << "it is held to its first promise";
+    expect(eq(says(*all[1], "nonsense", number).first, std::string{"unknown"}));
+    expect(eq(says(*all[2], promised, number).second, true));
+    expect(eq(says(*all[3], promised, number).first, std::string{"full"})) << "three others at most";
+    for (const auto& one : strangers.here->others()) expect(one.called.size() <= 64 && one.stays == Stays::neither);
+    strangers.here->end();
+    expect(eq(says(*all[2], promised, number).first, std::string{"unknown"}));
+}};
+
+UTest Pairing__ItIsOverInItsTime{"Pairing.ItIsOverInItsTime", clause{"OFERRY-PAIRING"}, [] {
+    Paired two;
+    two.pair({.adds = true, .joins = false}, {.adds = true, .joins = false}, {}, 700ms);
+    two.laptop.ferry->meets(two.at_study());
+    const auto a = one_at(two.here, kAnybody);
+    expect((a && a->stays == Stays::neither)) << "each of the two has others";
+    expect(!two.here->over());
+    std::this_thread::sleep_for(800ms);
+    expect(two.here->over() && two.there->over());
+    // One that is begun as soon as the one before is ended goes the same way. A node ends while it pairs, and is not waited for.
+    two.pair({.adds = true, .joins = true}, {.adds = true, .joins = true});
+    two.laptop.ferry->meets(two.at_study());
+    expect(one_at(two.here, kAnybody).has_value());
+    two.pair({.adds = true, .joins = true}, {.adds = true, .joins = true});
+    two.laptop.ferry->meets(two.at_study());
+    expect(one_at(two.here, kAnybody).has_value());
+    const auto began = std::chrono::steady_clock::now();
+    two.laptop_door.reset(), two.laptop.away();
+    expect(std::chrono::steady_clock::now() - began < 3s);
+}};
+
 // How it grows: 10,000 nodes, each of whom takes part in a few works. Whom one knows comes of that alone.
 UTest Contacts__ANetworkGrowsByWorkTogether{"Contacts.ANetworkGrowsByWorkTogether", clause{"OFERRY-CONTACTS"}, [] {
     constexpr int kNodes = 10'000, kWorks = 12'000, kMost = 100;

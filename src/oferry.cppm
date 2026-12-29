@@ -7,4 +7,5 @@ export import luban.oferry.tcp;
 export import luban.oferry.contacts;
 export import luban.oferry.letters;
 export import luban.oferry.link;
+export import luban.oferry.pairing;
 export import luban.oferry.ferry;
