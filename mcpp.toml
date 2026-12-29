@@ -30,7 +30,7 @@ mcpplibs.os        = "0.4.27"
 # The primitives: sealed boxes and HMAC of libsodium, the handshake of Noise.
 mcpplibs.mwrap     = { version = "2026.12.23.1", features = ["libsodium", "noise_c"] }
 # By commit until they are in the index.
-openlifa.openferry = { git = "https://github.com/openlifa/openferry.git", rev = "8ef1c7655b3da51f37301d3a654fec166729d59c" }
+openlifa.openferry = "0.1.1"
 luban.oself        = { git = "https://github.com/luban-os/oself.git", rev = "506dbcb5434fcbd8618b889f929b7f6ae056f7d0" }
 
 # openkal is the only system interface; the implementation is chosen by the target, and an ok image
