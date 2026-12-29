@@ -16,5 +16,7 @@ OFERRY-LINK
 OFERRY-MAKERS
 # what goes with a statement is fetched by its digest, and is what was asked for
 OFERRY-CONTENT
+# two nodes become one owner's where their person said so at both, and nobody in between passes for one of them
+OFERRY-PAIRING
 # whatever strangers send, a node goes on, and what they bring has a bound that is theirs
 OFERRY-STRANGERS

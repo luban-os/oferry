@@ -44,6 +44,9 @@ public:
     // Something did, between them. `to`: it went to them, and so their card is not one that nobody asked for.
     void                                               passed(std::string_view name, bool to = true);
     void                                               keep(std::string_view name, bool keeps);    // it is never forgotten
+    // Where a node was found that did not say so in its card: on a link, or where a person said. It is tried there after a start as well.
+    void                                               found(std::string_view name, const std::string& at);
+    std::string                                        where(std::string_view name) const;
     void                                               keep_only(const std::set<std::string, std::less<>>& names);    // these, and no others
     std::vector<std::string>                           nodes(std::size_t most) const;              // the one something passed with last first
     std::size_t                                        size() const;
@@ -57,7 +60,7 @@ private:
         oself::Known known;
         std::int64_t last { 0 };    // of the node's own time
         bool         keeps { false }, changed { false };
-        std::string  by;
+        std::string  by, at;
     };
     std::vector<std::string> make_room();
     void                     forget(const std::string& name);
@@ -179,7 +182,7 @@ Contacts::Contacts(std::filesystem::path root, std::size_t most, std::size_t giv
         const auto head = end == text.npos ? Json{} : oself::read_object(std::string_view{text}.substr(0, end));
         auto       is   = head.is_object() ? oself::Known::read(std::string_view{text}.substr(end + 1)) : std::nullopt;
         if (!is || is->name() != name) continue;
-        One one {.known = std::move(*is), .last = head.value("last", std::int64_t{0}), .keeps = head.value("keeps", false), .by = head.value("by", std::string{})};
+        One one {.known = std::move(*is), .last = head.value("last", std::int64_t{0}), .keeps = head.value("keeps", false), .by = head.value("by", std::string{}), .at = head.value("at", std::string{})};
         if (const auto last = lasts.find(name); last != lasts.end()) one.last = std::max(one.last, last->second);
         lived_ = std::max(lived_, one.last);
         if (!one.by.empty()) static_cast<void>(given_.put(name, one.by));
@@ -193,7 +196,8 @@ Contacts::~Contacts() { save(); }
 void Contacts::write(One& one) {
     one.changed = false;
     if (root_.empty()) return;
-    const Json head {{"last", one.last}, {"keeps", one.keeps}, {"by", one.by}};
+    Json head {{"last", one.last}, {"keeps", one.keeps}, {"by", one.by}};
+    if (!one.at.empty()) head["at"] = one.at;
     one.changed = !put_file(root_ / one.known.name(), head.dump() + "\n" + one.known.text(), one.by.empty());
 }
 
@@ -261,6 +265,19 @@ void Contacts::keep(std::string_view name, bool keeps) {
     const auto it = known_.find(name);
     if (it == known_.end() || std::exchange(it->second.keeps, keeps) == keeps) return;
     write(it->second);
+}
+
+void Contacts::found(std::string_view name, const std::string& at) {
+    const std::scoped_lock held{lock_};
+    const auto it = known_.find(name);
+    if (it == known_.end() || std::exchange(it->second.at, at) == at) return;
+    write(it->second);
+}
+
+std::string Contacts::where(std::string_view name) const {
+    const std::scoped_lock held{lock_};
+    const auto it = known_.find(name);
+    return it == known_.end() ? std::string{} : it->second.at;
 }
 
 std::vector<std::string> Contacts::nodes(std::size_t most) const {
