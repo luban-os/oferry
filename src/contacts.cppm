@@ -61,7 +61,7 @@ private:
     };
     std::vector<std::string> make_room();
     void                     forget(const std::string& name);
-    void                     write(One& one, bool lasting = false);
+    void                     write(One& one);
 
     std::filesystem::path                    root_;
     std::size_t                              most_;
@@ -83,7 +83,9 @@ namespace luban::oferry {
 
 namespace {
 
-constexpr std::string_view kLived = "lived";    // no name of a subject
+// For how long the node was there; and beneath that a line for each it knows: its name, and when something passed with it last. That
+// changes with every word, and what is lost of it with the power is no loss. It is no name of a subject.
+constexpr std::string_view kLived = "lived";
 
 // `lasting`: it is there after the power was gone.
 bool put_file(const std::filesystem::path& file, std::string_view text, bool lasting = false) {
@@ -165,8 +167,10 @@ std::vector<std::string> forgets(std::span<const Silence> known, std::size_t mos
 Contacts::Contacts(std::filesystem::path root, std::size_t most, std::size_t given, milliseconds silent) : root_(std::move(root)), most_(most), silent_(silent), given_(given) {
     if (root_.empty()) return;
     std::error_code ec;
-    const auto of = file_text(root_ / kLived);
-    std::from_chars(of.data(), of.data() + of.size(), lived_);
+    std::map<std::string, std::int64_t, std::less<>> lasts;
+    std::istringstream seen {file_text(root_ / kLived)};
+    seen >> lived_;
+    for (std::pair<std::string, std::int64_t> one; seen >> one.first >> one.second;) lasts.insert(one);
     for (const auto& at : std::filesystem::directory_iterator{root_, ec}) {
         const auto name = at.path().filename().string();
         if (!openself::is_name(name)) continue;
@@ -176,6 +180,8 @@ Contacts::Contacts(std::filesystem::path root, std::size_t most, std::size_t giv
         auto       is   = head.is_object() ? oself::Known::read(std::string_view{text}.substr(end + 1)) : std::nullopt;
         if (!is || is->name() != name) continue;
         One one {.known = std::move(*is), .last = head.value("last", std::int64_t{0}), .keeps = head.value("keeps", false), .by = head.value("by", std::string{})};
+        if (const auto last = lasts.find(name); last != lasts.end()) one.last = std::max(one.last, last->second);
+        lived_ = std::max(lived_, one.last);
         if (!one.by.empty()) static_cast<void>(given_.put(name, one.by));
         known_.emplace(name, std::move(one));
     }
@@ -183,18 +189,23 @@ Contacts::Contacts(std::filesystem::path root, std::size_t most, std::size_t giv
 
 Contacts::~Contacts() { save(); }
 
-void Contacts::write(One& one, bool lasting) {
+// What others told of others can be had again; every other card is there after the power was gone, each time its file is written.
+void Contacts::write(One& one) {
     one.changed = false;
     if (root_.empty()) return;
     const Json head {{"last", one.last}, {"keeps", one.keeps}, {"by", one.by}};
-    one.changed = !put_file(root_ / one.known.name(), head.dump() + "\n" + one.known.text(), lasting);
+    one.changed = !put_file(root_ / one.known.name(), head.dump() + "\n" + one.known.text(), one.by.empty());
 }
 
 void Contacts::save() {
     const std::scoped_lock held{lock_};
-    if (!root_.empty() && (!known_.empty() || lived_ != 0)) static_cast<void>(put_file(root_ / kLived, std::to_string(lived_)));
-    for (auto& one : known_ | std::views::values)
+    if (root_.empty() || (known_.empty() && lived_ == 0)) return;
+    auto text = std::format("{}\n", lived_);
+    for (auto& [name, one] : known_) {
         if (one.changed) write(one);
+        std::format_to(std::back_inserter(text), "{} {}\n", name, one.last);
+    }
+    static_cast<void>(put_file(root_ / kLived, text));
 }
 
 void Contacts::forget(const std::string& name) {
@@ -214,7 +225,7 @@ std::expected<oself::Known::Took, openself::Fault> Contacts::take(std::string_vi
             given_.drop(it->first);
             it->second.changed = true;
         }
-        if (!took || *took == oself::Known::Took::anew) write(it->second, it->second.by.empty());    // a split is kept as well
+        if (!took || *took == oself::Known::Took::anew) write(it->second);    // a split is kept as well
         return took;
     }
     const auto name = is->name();
@@ -224,7 +235,7 @@ std::expected<oself::Known::Took, openself::Fault> Contacts::take(std::string_vi
             forget(gone);
         }
     auto& one = known_.emplace(name, One{.known = oself::Known{std::move(*is)}, .last = lived_, .by = std::string{by}}).first->second;
-    write(one, by.empty());    // what others told of others can be had again
+    write(one);
     static_cast<void>(make_room());
     return oself::Known::Took::anew;
 }
@@ -239,16 +250,17 @@ void Contacts::passed(std::string_view name, bool to) {
     const std::scoped_lock held{lock_};
     const auto it = known_.find(name);
     if (it == known_.end()) return;
-    it->second.last    = lived_;
+    it->second.last = lived_;
+    if (!to || std::exchange(it->second.by, {}).empty()) return;
+    given_.drop(name);
     it->second.changed = true;
-    if (to && !std::exchange(it->second.by, {}).empty()) given_.drop(name);
 }
 
 void Contacts::keep(std::string_view name, bool keeps) {
     const std::scoped_lock held{lock_};
     const auto it = known_.find(name);
     if (it == known_.end() || std::exchange(it->second.keeps, keeps) == keeps) return;
-    write(it->second, keeps);
+    write(it->second);
 }
 
 std::vector<std::string> Contacts::nodes(std::size_t most) const {
