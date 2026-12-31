@@ -50,6 +50,7 @@ public:
         return oferry::read_line(text, now).transform([](const auto& is) { return openferry::conformance::Carried{is.node, is.at, is.secret, is.until}; });
     }
     openferry::Stays stays(const openferry::Pairs& one, const openferry::Pairs& other) override { return openferry::stays(one, other); }
+    openferry::Seat seat(const openferry::Host& at, std::string_view node, std::string_view as) override { return openferry::seat(at, node, as); }
 
 private:
     static oself::Bytes32 bytes(std::span<const unsigned char, 32> of) {
@@ -69,10 +70,10 @@ struct Node {
     std::string    card;
     oferry::Proof  proof;
 
-    explicit Node(std::string_view name, openself::Subject subject = openself::Subject::node, std::string what = {})
+    explicit Node(std::string_view name, openself::Subject subject = openself::Subject::node, std::string what = {}, std::string as = {})
         : key(oself::signer(seed(name))), line(*oself::begin(subject, key, oself::hex(seed("next")), kNow)),
           card(oself::write_card(line, {.n = 1, .called = std::string{name}, .answers = {}, .introduce = false, .more = oself::Json::object()}, kNow, std::chrono::days{30}, key)->text()),
-          proof(line.name(), [this] { return card; }, [this](oself::Statement s) { return oself::signed_by(std::move(s), key); }, std::move(what)) {}
+          proof(line.name(), [this] { return card; }, [this](oself::Statement s) { return oself::signed_by(std::move(s), key); }, std::move(what), std::move(as)) {}
     const std::string& name() const { return line.name(); }
 };
 
@@ -121,6 +122,18 @@ UTest Oferry__HoldsTheVectors{"Oferry.HoldsTheVectors", clause{"OFERRY-CONFORMAN
     const auto report = openferry::conformance::check(it);
     expect(report.ok()) << (report.failed | std::views::join_with('\n') | std::ranges::to<std::string>());
     expect(report.held > 100);
+}};
+
+// Whoever came says so beneath what its node signed; the one that is come to says nothing of the kind.
+UTest Path__SaysForWhomItCame{"Path.SaysForWhomItCame", clause{"OFERRY-PATH"}, [] {
+    Node b{"b"};
+    for (const auto* as : {"", "admin", "agent:dev"}) {
+        Node a{"a", openself::Subject::node, {}, as};
+        auto [x, y] = oferry::two_ends();
+        auto [one, other] = between(a, b, b.name(), std::move(x), std::move(y));
+        expect(fatal(one.has_value() && other.has_value()));
+        expect(eq((*other)->as(), std::string{as}) && (*one)->as().empty());
+    }
 }};
 
 UTest Path__IsBetweenTwoThatProvedTheirNames{"Path.IsBetweenTwoThatProvedTheirNames", clause{"OFERRY-PATH"}, [] {
