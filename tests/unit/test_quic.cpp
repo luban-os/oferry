@@ -213,3 +213,150 @@ UTest Quic__WhatIsTypedWaitsForNoFile{"Quic.WhatIsTypedWaitsForNoFile", [] {
                  static_cast<double>(bytes - was) / 1e6 / seconds, two.net.lost.load(), two.net.sent.load());
     expect(took[took.size() / 2] < 200 && took.back() < 1500);
 }};
+
+namespace {
+
+// One whose router gives it another address, or that writes the address of somebody else on what it sends.
+class Moving final : public Udp {
+public:
+    Moving(Net& net, const Endpoint& first, const Endpoint& then) : first_(net.at(first)), then_(net.at(then)) {}
+    Endpoint here() const override { return first_->here(); }
+    void send(const Endpoint& to, std::span<const std::byte> bytes) override { (elsewhere ? *then_ : *first_).send(to, bytes); }
+    std::optional<std::size_t> receive(std::span<std::byte> into, Endpoint& from, std::chrono::nanoseconds most) override {
+        // Somebody else's address is theirs: what goes there is not heard here.
+        auto& at = elsewhere && !lies ? *then_ : *first_;
+        return at.receive(into, from, std::min(most, std::chrono::nanoseconds{20ms}));
+    }
+    void wake() override { first_->wake(), then_->wake(); }
+    // How much came to the address that is somebody else's.
+    std::size_t came_there() {
+        std::vector<std::byte> into(2000);
+        Endpoint               from;
+        std::size_t            bytes = 0;
+        while (const auto n = then_->receive(into, from, 1ms)) bytes += *n;
+        return bytes;
+    }
+    std::atomic<bool> elsewhere { false }, lies { false };
+
+private:
+    std::unique_ptr<Net::Place> first_, then_;
+};
+
+const Endpoint kOther {net::address::v4(10, 9, 9, 9), 5000};
+
+}  // namespace
+
+// A connection goes on where a router gives one of the two another address: that is asked, and sent to once it answers.
+UTest Quic__AnotherAddressOfTheOtherIsFollowed{"Quic.AnotherAddressOfTheOtherIsFollowed", [] {
+    Two   two {{.delay = 5ms}, gives_back};
+    auto  place = std::make_unique<Moving>(two.net, Endpoint{net::address::v4(10, 0, 0, 3), 1}, kOther);
+    auto& moves = *place;
+    Quic  third {std::move(place), {}};
+    auto  way = open_to(third, kStudy, 10s);
+    expect(fatal(way.has_value() && (*way)->write("before") && eq(all_of(**way, 6), std::string{"before"})));
+    moves.elsewhere = true;
+    const auto from = Clock::now();
+    expect(fatal((*way)->write("after") && eq(all_of(**way, 5, 10s), std::string{"after"})));
+    expect(Clock::now() - from < 3s) << std::chrono::duration<double>(Clock::now() - from).count();
+    const auto much = some(1'000'000);
+    std::jthread writes {[&] { static_cast<void>((*way)->write(much)); }};
+    expect(all_of(**way, much.size(), 20s) == much);
+}};
+
+// Whoever is at the other end cannot have what it is sent go to somebody who did not ask for it.
+UTest Quic__NobodyElseIsSentWhatOneAsksFor{"Quic.NobodyElseIsSentWhatOneAsksFor", [] {
+    Net  network {{.delay = 2ms}};
+    auto place = std::make_unique<Moving>(network, kLap, kOther);
+    auto& lies = *place;
+    std::promise<std::shared_ptr<Way>> comes;
+    Quic study {at(network, kStudy), {.comes = [&](Way way, Quic::Conn) { comes.set_value(std::make_shared<Way>(std::move(way))); }, .other = {}, .silent = {}}};
+    Quic lap {std::move(place), {}};
+    auto way = open_to(lap, kStudy, 10s);
+    expect(fatal(way.has_value() && (*way)->write("x")));
+    const auto there = comes.get_future().get();
+    expect(fatal(eq(all_of(**there, 1), std::string{"x"})));
+    lies.lies = lies.elsewhere = true;
+    static_cast<void>((*way)->write("y"));
+    expect(fatal(eq(all_of(**there, 1), std::string{"y"})));
+    std::jthread writes {[&] { static_cast<void>((*there)->write(some(3'000'000))); }};
+    std::this_thread::sleep_for(1500ms);
+    const auto bytes = lies.came_there();    // questions alone
+    expect(bytes < 2000) << bytes;
+    (*there)->end();
+}};
+
+// A packet that was made without any key changes nothing, whatever names it bears.
+UTest Quic__WhatNoKeyWasUsedForChangesNothing{"Quic.WhatNoKeyWasUsedForChangesNothing", [] {
+    Net net_ {{}};
+    std::mutex             lock;
+    std::vector<std::byte> seen;      // the first packet the one that is come to sends: the names are in its head
+    class Listens final : public Udp {
+    public:
+        Listens(std::unique_ptr<Udp> of, std::mutex& lock, std::vector<std::byte>& seen) : of_(std::move(of)), lock_(lock), seen_(seen) {}
+        Endpoint here() const override { return of_->here(); }
+        void send(const Endpoint& to, std::span<const std::byte> bytes) override {
+            if (const std::scoped_lock held{lock_}; seen_.empty() && (bytes[0] & std::byte{0x80}) != std::byte{0}) seen_.assign(bytes.begin(), bytes.end());
+            of_->send(to, bytes);
+        }
+        std::optional<std::size_t> receive(std::span<std::byte> into, Endpoint& from, std::chrono::nanoseconds most) override { return of_->receive(into, from, most); }
+        void wake() override { of_->wake(); }
+    private:
+        std::unique_ptr<Udp>    of_;
+        std::mutex&             lock_;
+        std::vector<std::byte>& seen_;
+    };
+    std::atomic<Quic::Conn> on { 0 };
+    std::vector<Way>        ways;
+    Quic study {std::make_unique<Listens>(at(net_, kStudy), lock, seen), {.comes = [&](Way way, Quic::Conn one) { ways.push_back(std::move(way)), on = one; }, .other = {}, .silent = {}}};
+    Quic lap {at(net_, kLap), {}};
+    auto way = open_to(lap, kStudy, 10s);
+    expect(fatal(way.has_value() && (*way)->write("x")));
+    for (const auto until = Clock::now() + 5s; on == 0 && Clock::now() < until;) std::this_thread::sleep_for(5ms);
+    std::vector<std::byte> forged;
+    {
+        const std::scoped_lock held{lock};
+        const auto theirs = static_cast<std::size_t>(seen[5]), ours = static_cast<std::size_t>(seen[6 + theirs]);
+        forged.assign(seen.begin(), seen.begin() + 5);
+        forged[0] = std::byte{0xc0};
+        forged.push_back(static_cast<std::byte>(ours));
+        forged.insert(forged.end(), seen.begin() + static_cast<std::ptrdiff_t>(7 + theirs), seen.begin() + static_cast<std::ptrdiff_t>(7 + theirs + ours));
+        forged.push_back(static_cast<std::byte>(theirs));
+        forged.insert(forged.end(), seen.begin() + 6, seen.begin() + static_cast<std::ptrdiff_t>(6 + theirs));
+        for (const int b : {0, 0x40, 32}) forged.push_back(static_cast<std::byte>(b));
+        forged.resize(forged.size() + 32, std::byte{'x'});
+    }
+    auto stranger = net_.at(kOther);
+    stranger->send(kStudy, forged);
+    std::this_thread::sleep_for(100ms);
+    const auto is = study.quality(on);
+    expect(is && is->there == kLap);
+    std::vector<std::byte> into(2000);
+    Endpoint               from;
+    expect(!stranger->receive(into, from, 300ms).has_value()) << "it is sent something";
+}};
+
+// Connections that were begun under addresses nobody is at do not keep others from coming.
+UTest Quic__WhatIsBegunAndNeverMetMakesRoom{"Quic.WhatIsBegunAndNeverMetMakesRoom", [] {
+    // What a connection begins with, one for each.
+    class Keeps final : public Udp {
+    public:
+        explicit Keeps(std::map<Endpoint, std::vector<std::byte>>& into) : into_(into) {}
+        Endpoint here() const override { return kOther; }
+        void send(const Endpoint& to, std::span<const std::byte> bytes) override { into_.try_emplace(to, bytes.begin(), bytes.end()); }
+        std::optional<std::size_t> receive(std::span<std::byte>, Endpoint&, std::chrono::nanoseconds most) override { return std::this_thread::sleep_for(std::min(most, std::chrono::nanoseconds{5ms})), std::nullopt; }
+        void wake() override {}
+    private:
+        std::map<Endpoint, std::vector<std::byte>>& into_;
+    };
+    std::map<Endpoint, std::vector<std::byte>> begun;
+    {
+        Quic one {std::make_unique<Keeps>(begun), {}};
+        for (int i = 0; i < 600; ++i) static_cast<void>(one.connect({net::address::v4(10, 8, static_cast<std::uint8_t>(i >> 8), static_cast<std::uint8_t>(i)), 9}, 0ms));
+    }
+    expect(fatal(begun.size() >= 600));
+    Two two {{}, gives_back};
+    for (const auto& [as, bytes] : begun) two.net.at(as)->send(kStudy, bytes);
+    auto way = open_to(two.lap, kStudy, 5s);
+    expect(fatal(way.has_value())) << (way ? "" : way.error());
+    expect((*way)->write("there is room") && eq(all_of(**way, 13), std::string{"there is room"}));
+}};

@@ -103,6 +103,7 @@ namespace {
 namespace noise = mcpplibs::mwrap::noise_c::macros;
 
 constexpr std::size_t kMessage = 65535, kTag = 16;    // of Noise: the longest message, and what is added to one
+constexpr auto        kFollows = std::chrono::seconds{10};    // after the last word over one stream until the next one is there
 
 struct Free {
     void operator()(NoiseHandshakeState* s) const { noise_handshakestate_free(s); }
@@ -162,6 +163,7 @@ struct Path::Impl final : Course {
     std::size_t  next { 0 };    // the length of the message that is coming, where it was read already
     std::string  came;          // of the last one, not read yet
     bool         broken { false }, follows { false };    // the second: what the other says from here on comes over the next stream
+    std::chrono::steady_clock::time_point follows_until;    // which is there by then, or never
 
     // Of the streams. Reading and writing leave the one it goes by each by itself, and what it went by is ended after both.
     std::mutex                         streams;
@@ -210,7 +212,12 @@ struct Path::Impl final : Course {
     // Where the other said that it goes on over the next stream: nothing, where that is not there by `until`; false: it never is.
     std::optional<bool> reads_on(std::chrono::steady_clock::time_point until) {
         std::unique_lock held{streams};
-        if (!given.wait_until(held, until, [&] { return then || ended; })) return std::nullopt;
+        if (!given.wait_until(held, std::min(until, follows_until), [&] { return then || ended; })) {
+            if (std::chrono::steady_clock::now() < follows_until) return std::nullopt;
+            held.unlock();
+            ends();
+            return false;
+        }
         if (!then || ended) return false;
         lines    = Lines{shared(then)};
         reads_of = then;
@@ -412,7 +419,7 @@ std::optional<std::size_t> Path::read(std::span<char> into, milliseconds most) {
             return 0;
         }
         message->resize(inside.size);
-        p.follows = message->empty();
+        if ((p.follows = message->empty())) p.follows_until = std::chrono::steady_clock::now() + kFollows;
         p.came    = std::move(*message);
     }
     const auto n = std::min(into.size(), p.came.size());

@@ -357,6 +357,7 @@ struct Ferry::Impl {
     std::map<std::string, std::set<std::string>, std::less<>>     fetched;     // for whom letters were asked for, by the node that keeps them
     std::map<std::string, std::weak_ptr<Stream>, std::less<>>     holds;       // the paths on which this node waits
     std::map<std::string, std::size_t, std::less<>>               paths;       // that others opened, by whom
+    std::map<std::string, std::size_t>                            nobody_yet;  // of those by datagrams, which proved nothing so far, by address
     std::map<std::string, std::pair<Clock::time_point, int>, std::less<>> passed_on;
     std::map<std::string, std::pair<milliseconds, Clock::time_point>, std::less<>> clocks;    // the nodes whose are another, by how much, and when that was seen
     std::set<std::string>                waits_at, waiting;                    // inboxes: seen to; where the wait stands
@@ -548,8 +549,8 @@ struct Ferry::Impl {
         const auto it = clocks.find(node);
         return it != clocks.end() && Clock::now() - it->second.second < kClocks;
     }
-    std::unique_ptr<Path> answered(Way way, const Came& how) {
-        auto path = answer_path(std::move(way), proof, system.now(), bounds.opens);
+    std::unique_ptr<Path> answered(Way way, const Came& how, milliseconds most) {
+        auto path = answer_path(std::move(way), proof, system.now(), most);
         if (!path) {
             static_cast<void>(has_another_clock(path.error()));
             return nullptr;
@@ -1150,7 +1151,7 @@ struct Ferry::Impl {
         auto way = opened(direct(relay), openferry::For::relayed, {{"id", id}});
         if (!way) return;
         const Came how{By::relayed, relay};
-        if (auto path = answered(std::move(*way), how)) serve(std::move(path), how);
+        if (auto path = answered(std::move(*way), how, bounds.opens)) serve(std::move(path), how);
     }
 
     // Paths that were open lead nowhere, and nobody of one's own is known to be where they were.
@@ -1214,19 +1215,36 @@ struct Ferry::Impl {
     }
     // A stream another opened: a path begins on it, or one there is goes on over it.
     void comes_in(Way raw, Came how) {
+        const auto there = how.by == By::datagrams ? quic->quality(how.on) : std::nullopt;
+        const auto from  = there ? there->there.address.to_string() : std::string{};
         {
             const std::scoped_lock held{lock};
             std::size_t all = 0;
             for (const auto n : paths | std::views::values) all += n;
             if (over || all >= bounds.paths) return;
+            // Somebody who opens streams without end, and proves nothing on them, leaves room for others.
+            if (!from.empty()) {
+                auto& n = nobody_yet[from];
+                if (n >= std::max<std::size_t>(1, bounds.paths / 16)) return;
+                ++n;
+            }
             ++paths[""];    // nobody yet
         }
-        crew.start([this, raw = std::make_shared<Way>(seen(std::move(raw))), how = std::move(how)] {
-            Lines lines{std::move(*raw)};
-            if (lines.begins(kOn, bounds.opens)) goes_on(lines, how);
-            else if (auto path = answered(lines.rest(), how)) serve(std::move(path), how);
+        crew.start([this, raw = std::make_shared<Way>(seen(std::move(raw))), how = std::move(how), from] {
+            Lines      lines{std::move(*raw)};
+            const auto until = Clock::now() + bounds.opens;
+            const bool goes  = lines.begins(kOn, bounds.opens);
+            auto       path  = goes ? nullptr : answered(lines.rest(), how, std::max(milliseconds{0}, std::chrono::ceil<milliseconds>(until - Clock::now())));
+            if (!goes) proved_or_gone(from);
+            if (goes) goes_on(lines, how), proved_or_gone(from);
+            else if (path) serve(std::move(path), how);
             leaves("");
         });
+    }
+    void proved_or_gone(const std::string& from) {
+        if (from.empty()) return;
+        const std::scoped_lock held{lock};
+        if (const auto it = nobody_yet.find(from); it != nobody_yet.end() && --it->second == 0) nobody_yet.erase(it);
     }
     void leaves(std::string_view peer) {
         const std::scoped_lock held{lock};

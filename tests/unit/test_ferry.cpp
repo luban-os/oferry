@@ -2,6 +2,7 @@
 // network (tests/support), where they are behind routers.
 import std;
 import luban.oferry;
+import luban.oferry.quic;
 import luban.oferry.testing.net;
 import mcpplibs.mtest;
 
@@ -1379,4 +1380,30 @@ UTest Ferry__WithoutDatagramsOrLeaveItIsAsBefore{"Ferry.WithoutDatagramsOrLeaveI
         expect(is->by == oferry::Ferry::By::relayed);
         typed.some(20);
     }
+}};
+
+// Somebody who proves nothing and opens streams without end, with one byte on each, keeps nobody else from coming.
+UTest Ferry__StreamsThatSayNothingLeaveRoom{"Ferry.StreamsThatSayNothingLeaveRoom", clause{"OFERRY-STRANGERS"}, [] {
+    Homes homes { home("198.51.100.1", Mapping::same, Filter::port), home("198.51.100.2", Mapping::same, Filter::port) };
+    class Place final : public oferry::Udp {
+    public:
+        explicit Place(std::unique_ptr<oferry::testing::Net::Place> of) : of_(std::move(of)) {}
+        oferry::Endpoint here() const override { return of_->here(); }
+        void send(const oferry::Endpoint& to, std::span<const std::byte> bytes) override { of_->send(to, bytes); }
+        std::optional<std::size_t> receive(std::span<std::byte> into, oferry::Endpoint& from, std::chrono::nanoseconds most) override { return of_->receive(into, from, most); }
+        void wake() override { of_->wake(); }
+    private:
+        std::unique_ptr<oferry::testing::Net::Place> of_;
+    };
+    oferry::Quic stranger {std::make_unique<Place>(homes.network.at(on_the_network("203.0.113.66:1"))), {}};
+    const auto   on = stranger.connect(on_the_network("203.0.113.1:7411"), 10s);
+    expect(fatal(on.has_value())) << (on ? "" : on.error());
+    std::vector<oferry::Way> all;
+    for (int i = 0; i < 250; ++i)
+        if (auto way = stranger.open(*on, 1s)) static_cast<void>((*way)->write(std::string_view{"\0", 1})), all.push_back(std::move(*way));
+    std::this_thread::sleep_for(300ms);
+    const auto from = std::chrono::steady_clock::now();
+    Typing     typed = bus(homes);    // both come to that office to meet
+    typed.some(5);
+    expect(std::chrono::steady_clock::now() - from < 3s);
 }};

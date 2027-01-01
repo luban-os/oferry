@@ -7,6 +7,7 @@ export module luban.oferry.quic;
 import std;
 export import luban.oferry.stream;
 export import luban.oferry.udp;
+import luban.oferry.stun;
 
 export namespace luban::oferry {
 
@@ -26,7 +27,8 @@ public:
     std::expected<Conn, std::string> connect(const Endpoint& to, milliseconds most, std::stop_token enough = {});
     // A stream on it, which is as a TCP connection is to what is above it.
     std::expected<Way, std::string>  open(Conn on, milliseconds most, std::stop_token enough = {});
-    // The other is there now, as was shown otherwise: it is sent there from here on, and something is sent at once.
+    // The other is there now, as was shown otherwise: it is sent there from here on, and something is sent at once. Where its datagrams come from
+    // another address, that is asked here, and sent to once it answers (openferry 5.8).
     void                             is_at(Conn on, const Endpoint& there);
     Udp&                             over();
 
@@ -44,8 +46,9 @@ private:
 };
 
 // The keys of the connections, in place of those of TLS (openferry 5.8): the secret of the first packets, by the name the one that opens gave the
-// other; what the two made by X25519, by all that was said for it; the secret of one direction at a level; and that after a key update. Of each
-// secret, the key that seals, the start of the nonces and the key that hides the headers, one after another.
+// other; what the two made by X25519, by all that was said for it; the secret of one direction at a level; that after a key update; and that by
+// which the two ask another address of each other. Of each but the last, the key that seals, the start of the nonces and the key that hides the
+// headers, one after another.
 namespace datagram_keys {
 
 using Secret = std::array<std::uint8_t, 32>;
@@ -53,6 +56,7 @@ Secret first(std::span<const std::uint8_t> name, bool opens);
 Secret shared(const Secret& made, std::string_view said);
 Secret secret(const Secret& shared, bool opens, bool meeting);
 Secret next(const Secret& secret);
+Secret asks(const Secret& shared);
 std::array<std::uint8_t, 76> of(const Secret& secret);
 
 }  // namespace datagram_keys
@@ -81,10 +85,11 @@ constexpr std::size_t   kHolds   = std::size_t{1} << 19;    // of a stream, writ
 constexpr std::uint64_t kWindow  = std::uint64_t{1} << 18, kWindows = std::uint64_t{1} << 20;
 constexpr std::uint64_t kWidest  = std::uint64_t{1} << 23;    // of a stream; of a connection, twice this
 constexpr std::uint64_t kStreams = 256;
-// Strangers begin connections: so many at once, of one address, and of those that have not yet answered.
-constexpr std::size_t   kConnections = 256, kFromOne = 16, kBeginning = 64;
+// Strangers begin connections: so many at once, of one address, and of those that have not yet answered, of which the oldest goes for another.
+constexpr std::size_t   kConnections = 256, kFromOne = 16, kBeginning = 256;
 // One side says something so often; after so long without a word it may be gone, and after longer it is.
 constexpr auto          kAlive = std::chrono::seconds{5}, kQuiet = std::chrono::seconds{8}, kGone = std::chrono::seconds{30};
+constexpr auto          kAsks    = std::chrono::milliseconds{200};    // between two questions to another address of the other
 constexpr auto          kUnused  = std::chrono::minutes{2};    // a connection without a stream
 constexpr auto          kLast    = std::chrono::milliseconds{800};
 constexpr std::uint32_t kVersion = openferry::datagrams, kSpoken = 1;    // on the wire; to the transport
@@ -193,6 +198,10 @@ struct Connection : std::enable_shared_from_this<Connection> {
     std::set<Name>                                names;
     Clock::time_point                             used { Clock::now() }, heard_at { Clock::now() };
     bool                                          told { false };      // that it is silent
+    std::string                                   checks, called;      // the secret by which the two ask another address of each other, and its name
+    std::optional<Endpoint>                       elsewhere;           // where its datagrams come from now, which is asked
+    stun::Id                                      asked {};
+    Clock::time_point                             asked_at {};
     ~Connection() { if (quic) ngtcp2_conn_del(quic); }
 };
 
@@ -328,7 +337,9 @@ struct Quic::Impl : std::enable_shared_from_this<Quic::Impl> {
     }
     static int is_met(ngtcp2_conn*, void* user) {
         auto& c = of(user);
-        c.ready = true;
+        c.ready = true, c.heard_at = Clock::now();
+        for (const auto b : datagram_keys::asks(c.shared)) c.checks += std::format("{:02x}", b);
+        c.called = stun::name_of(c.checks);
         c.all->changed.notify_all();
         return 0;
     }
@@ -584,7 +595,8 @@ struct Quic::Impl : std::enable_shared_from_this<Quic::Impl> {
         auto* const data = reinterpret_cast<std::uint8_t*>(datagram.data());
         if (datagram.empty()) return;
         if (!(data[0] & 0x40)) {
-            if (events.other) events.other({reinterpret_cast<const char*>(data), datagram.size()}, from);
+            const std::string_view text {reinterpret_cast<const char*>(data), datagram.size()};
+            if (!is_a_check(text, from) && events.other) events.other(text, from);
             return;
         }
         if (!renamed({data, datagram.size()}, kVersion, kSpoken)) return;
@@ -602,10 +614,14 @@ struct Quic::Impl : std::enable_shared_from_this<Quic::Impl> {
             }
             const Nowhere         nowhere;
             const ngtcp2_pkt_info nothing {};
-            const auto was = received(*c);
-            const int  r   = q::ngtcp2_conn_read_pkt(c->quic, &nowhere.path, &nothing, data, datagram.size(), now());
-            // Where the network gave the other another address, its next word comes from there, and is known by its key.
-            if (received(*c) != was) c->at = from, c->heard_at = Clock::now(), c->told = false;
+            // One with a long header is counted where it is let go unread, and proves nothing once the two have met.
+            const bool proves = !(data[0] & 0x80) && c->ready;
+            const auto was    = received(*c);
+            const int  r      = q::ngtcp2_conn_read_pkt(c->quic, &nowhere.path, &nothing, data, datagram.size(), now());
+            if (proves && received(*c) != was) {
+                c->heard_at = Clock::now(), c->told = false;
+                if (from != c->at) asks(*c, from);
+            }
             if (r == 0) says_all(*c);
             else if (r == q::NGTCP2_ERR_DRAINING) ends(*c, "it was ended there");
             else {
@@ -616,14 +632,54 @@ struct Quic::Impl : std::enable_shared_from_this<Quic::Impl> {
         }
         for (auto& [way, on] : opened) events.comes(std::move(way), on);
     }
-    bool takes_another(const Endpoint& from) const {
-        std::size_t same = 0, beginning = 0;
+    bool takes_another(const Endpoint& from) {
+        std::size_t                 same = 0, beginning = 0, there = 0;
+        std::shared_ptr<Connection> oldest;
         for (const auto& c : all) {
-            if (c->opened) continue;
-            same += c->at.address == from.address;
-            beginning += !c->ready;
+            if (c->over) continue;
+            const bool begins = !c->opened && !c->ready;
+            if (begins && !oldest) oldest = c;
+            beginning += begins, there += !begins, same += !c->opened && c->at.address == from.address;
         }
-        return events.comes && all.size() < kConnections && same < kFromOne && beginning < kBeginning;
+        if (!events.comes || there >= kConnections || same >= kFromOne) return false;
+        if (beginning >= kBeginning) ends(*oldest, {});
+        return true;
+    }
+
+    // ── where the other is ──────────────────────────────────────────
+
+    // Its datagrams come from another address, as where a router gave it one. That address is asked by what only the two know, and until it
+    // answers nothing else goes there: whoever writes another's address on a datagram sends them no more than a question.
+    void asks(Connection& c, const Endpoint& there) {
+        if (Clock::now() - c.asked_at < kAsks) return;
+        c.elsewhere = there, c.asked_at = Clock::now();
+        randombytes_buf(c.asked.data(), c.asked.size());
+        says(there, stun::request(c.asked, c.called, c.checks));
+    }
+    void says(const Endpoint& to, std::string_view datagram) { udp->send(to, std::as_bytes(std::span{datagram})); }
+    // Whether it is a question of one of the connections to this address, which is answered, or the answer to one.
+    bool is_a_check(std::string_view datagram, const Endpoint& from) {
+        const auto message = stun::read(datagram);
+        if (!message) return false;
+        const std::scoped_lock held{lock};
+        for (const auto& c : all) {
+            if (c->over || !c->ready) continue;
+            if (message->asks && message->username == c->called) {
+                if (const auto back = stun::answer(datagram, from, c->checks)) says(from, *back);
+                return true;
+            }
+            if (!message->asks && c->elsewhere && message->id == c->asked) {
+                if (stun::proves(datagram, c->checks) && from == *c->elsewhere) goes_to(*c, from);
+                return true;
+            }
+        }
+        return false;
+    }
+    void goes_to(Connection& c, const Endpoint& there) {
+        c.at = there, c.elsewhere.reset();
+        ngtcp2_conn_set_keep_alive_timeout(c.quic, 1);    // what is due is written at once
+        says_all(c);
+        if (!c.over) ngtcp2_conn_set_keep_alive_timeout(c.quic, ns(kAlive));
     }
     static std::uint64_t received(Connection& c) {
         ngtcp2_conn_info is {};
@@ -687,7 +743,8 @@ public:
         const auto n = std::min(into.size(), f.came.size() - f.taken);
         if (n == 0) return 0;
         std::ranges::copy_n(f.came.begin() + static_cast<std::ptrdiff_t>(f.taken), static_cast<std::ptrdiff_t>(n), into.begin());
-        if ((f.taken += n) == f.came.size()) f.came.clear(), f.taken = 0;
+        // What was read goes, also where whoever reads never has all of it.
+        if ((f.taken += n) >= f.came.size() / 2) f.came.erase(0, f.taken), f.taken = 0;
         // What was read makes room for more.
         if (const auto c = f.of.lock(); c && !c->over) {
             static_cast<void>(ngtcp2_conn_extend_max_stream_offset(c->quic, f.id, n));
@@ -800,12 +857,7 @@ std::expected<Way, std::string> Quic::open(Conn on, milliseconds most, std::stop
 
 void Quic::is_at(Conn on, const Endpoint& there) {
     const std::scoped_lock held{impl_->lock};
-    if (const auto c = impl_->of_number(on); c && c->ready) {
-        c->at = there;
-        ngtcp2_conn_set_keep_alive_timeout(c->quic, 1);    // what is due is written at once
-        impl_->says_all(*c);
-        ngtcp2_conn_set_keep_alive_timeout(c->quic, ns(kAlive));
-    }
+    if (const auto c = impl_->of_number(on); c && c->ready) impl_->goes_to(*c, there);
 }
 
 std::optional<Quic::Quality> Quic::quality(Conn on) const {
@@ -823,6 +875,7 @@ Secret first(std::span<const std::uint8_t> name, bool opens) { return derived(ex
 Secret shared(const Secret& made, std::string_view said) { return extracted(said, made); }
 Secret secret(const Secret& shared, bool opens, bool meeting) { return derived(shared, openferry::secrets[(meeting ? 2 : 4) + (opens ? 0 : 1)]); }
 Secret next(const Secret& secret) { return derived(secret, openferry::key_next); }
+Secret asks(const Secret& shared) { return derived(shared, openferry::key_asks); }
 std::array<std::uint8_t, 76> of(const Secret& secret) {
     const auto keys = keys_of(secret);
     std::array<std::uint8_t, 76> out {};

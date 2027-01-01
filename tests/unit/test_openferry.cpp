@@ -58,6 +58,10 @@ public:
         namespace keys = oferry::datagram_keys;
         keys::Secret shared {};
         std::ranges::copy(made.substr(0, shared.size()), shared.begin());
+        if (which == 7) {
+            const auto asks = keys::asks(keys::shared(shared, said));
+            return {asks.begin(), asks.end()};
+        }
         auto secret = which < 2 ? keys::first({reinterpret_cast<const std::uint8_t*>(said.data()), said.size()}, which == 0)
                                 : keys::secret(keys::shared(shared, said), which % 2 == 0, which < 4);
         if (which == 6) secret = keys::next(secret);
@@ -155,6 +159,22 @@ UTest Path__SaysForWhomItCame{"Path.SaysForWhomItCame", clause{"OFERRY-PATH"}, [
         expect(fatal(one.has_value() && other.has_value()));
         expect(eq((*other)->as(), std::string{as}) && (*one)->as().empty());
     }
+}};
+
+// One says that it goes on over another stream, and the other never gets that: whoever reads finds the end, and does not wait for ever.
+UTest Path__AMoveThatNeverComesIsItsEnd{"Path.AMoveThatNeverComesIsItsEnd", clause{"OFERRY-DIRECT"}, [] {
+    Node a{"a"}, b{"b"};
+    auto [x, y] = oferry::two_ends();
+    auto [one, other] = between(a, b, b.name(), std::move(x), std::move(y));
+    expect(fatal(one.has_value() && other.has_value()));
+    expect((*one)->write("before") && eq(all_of(**other, 6), std::string{"before"}));
+    auto [there, nobody] = oferry::two_ends();
+    expect((*one)->course()->moves(std::move(there)));
+    std::vector<char>          piece(100);
+    std::optional<std::size_t> got;
+    const auto                 from = std::chrono::steady_clock::now();
+    while (!got && std::chrono::steady_clock::now() - from < 20s) got = (*other)->read(piece, 1s);
+    expect(got && eq(*got, 0uz)) << "it is late, and will always be";
 }};
 
 UTest Path__IsBetweenTwoThatProvedTheirNames{"Path.IsBetweenTwoThatProvedTheirNames", clause{"OFERRY-PATH"}, [] {
