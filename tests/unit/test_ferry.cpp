@@ -1350,7 +1350,7 @@ UTest Ferry__ARouterThatForgetsIsPassedAgain{"Ferry.ARouterThatForgetsIsPassedAg
 UTest Ferry__OverTheSystemsDatagramsTheyMeet{"Ferry.OverTheSystemsDatagramsTheyMeet", clause{"OFERRY-DIRECT"}, [] {
     Homes homes { nullptr, nullptr, {}, false };    // without those of the tests' network
     for (auto* one : {&homes.a, &homes.b, &homes.office}) {
-        auto sockets = oferry::udp();
+        auto sockets = oferry::udp({.port = 0});    // as the README has it, of a node's own port
         expect(fatal(sockets.has_value())) << (sockets ? "" : sockets.error());
         if (one == &homes.office) {
             const std::scoped_lock held{homes.world.lock};
