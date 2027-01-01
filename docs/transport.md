@@ -31,7 +31,9 @@ control and a change of address come with it. At 1 % random loss a loss-based co
 
 ## Which routers a direct way passes
 
-Tried in a simulated network (`tests/support`), not with real routers.
+Tried in a simulated network (`tests/support`). With real routers once (2027-01-01): a computer behind a home's router, which leaves by one port to
+everybody, and a hosted machine behind a cloud's found one another by the checks of 5.10, within five seconds, and datagrams went both ways at
+the 250 ms the two are apart. The address each is seen at came from public STUN servers there, as no third node took part.
 
 | the routers of the two | direct |
 |---|---|
@@ -39,6 +41,7 @@ Tried in a simulated network (`tests/support`), not with real routers.
 | one takes another port for each destination, the other lets in from any port of an address it sent to | yes |
 | one takes another port for each, the other lets in only from the port it sent to | no, it stays relayed |
 | both take another port for each destination | no, it stays relayed |
+| one router for both, which does not lead its own address back in | no by that address; on one link they find each other without it (openferry 10) |
 | IPv6 behind a firewall | yes |
 | a router forgets its mappings while a path is open | yes, sought again after 8 s of silence |
 
