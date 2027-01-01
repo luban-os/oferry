@@ -1,7 +1,7 @@
 # oferry
 
 How what one says gets to somebody whose name one knows: letters that wait until they are fetched, paths between two nodes, and whom a node knows.
-[openferry 0.1](https://github.com/openlifa/openferry) as one C++23 library. Datagrams and direct ways: [docs/transport.md](docs/transport.md).
+[openferry 0.2](https://github.com/openlifa/openferry) as one C++23 library. Datagrams and direct ways: [docs/transport.md](docs/transport.md).
 
 [![CI](https://github.com/luban-os/oferry/actions/workflows/ci.yml/badge.svg)](https://github.com/luban-os/oferry/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)

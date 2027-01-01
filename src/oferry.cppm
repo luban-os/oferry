@@ -1,4 +1,4 @@
-// luban.oferry: how what one says gets to somebody whose name one knows (openferry 0.1). It holds no key, and all it needs of
+// luban.oferry: how what one says gets to somebody whose name one knows (openferry 0.2). It holds no key, and all it needs of
 // the system it is in is `System`.
 export module luban.oferry;
 export import luban.oferry.stream;
