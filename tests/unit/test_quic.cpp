@@ -1,6 +1,7 @@
 // Streams over datagrams, upon the tests' network (tests/support).
 import std;
 import luban.oferry.quic;
+import openferry;
 import luban.oferry.testing.net;
 import mcpplibs.mtest;
 import mcpplibs.os.net;
@@ -146,6 +147,44 @@ UTest Quic__TheSystemsDatagramsByBothItsAddresses{"Quic.TheSystemsDatagramsByBot
         std::jthread writes {[&] { expect((*way)->write(much)); }};
         expect(all_of(**way, much.size()) == much) << to.to_string();
     }
+}};
+
+// Whatever comes to the port: noise, what begins as a message of STUN or a packet of QUIC does and is none, and packets that say more of
+// themselves than there is.
+UTest Quic__WhateverStrangersSendItGoesOn{"Quic.WhateverStrangersSendItGoesOn", [] {
+    Two two {{}, gives_back};
+    const Endpoint stranger {net::address::v4(10, 0, 0, 9), 1};
+    auto          place = two.net.at(stranger);
+    std::mt19937  any {11};
+    const auto    some_of = [&](std::size_t most) {
+        std::vector<std::byte> out(any() % most);
+        for (auto& b : out) b = static_cast<std::byte>(any());
+        return out;
+    };
+    const auto version = [](std::vector<std::byte>& packet, std::size_t at) {
+        for (int i = 0; i < 4; ++i) packet[at + i] = static_cast<std::byte>(openferry::datagrams >> (24 - 8 * i));
+    };
+    for (int i = 0; i < 3000; ++i) {
+        auto packet = some_of(1500);
+        if (packet.size() >= 40) {
+            switch (i % 4) {
+                case 1: packet[0] = std::byte{0xc0}, packet[5] = std::byte{12}, packet[18] = std::byte{12}, version(packet, 1); break;    // a long header
+                case 2: packet[0] = std::byte{0x40}; break;    // a short one
+                case 3: packet[0] = std::byte{0}, packet[4] = std::byte{0x21}, packet[5] = std::byte{0x12}, packet[6] = std::byte{0xa4}, packet[7] = std::byte{0x42}; break;    // STUN
+            }
+        }
+        if (i % 16 == 1) {
+            // A handshake packet of 1200 bytes whose length is all but the largest there is.
+            packet.assign(1200, std::byte{0});
+            packet[0] = std::byte{0xe0}, packet[5] = std::byte{8}, packet[14] = std::byte{8};
+            version(packet, 1);
+            for (int k = 23; k < 31; ++k) packet[k] = std::byte{0xff};
+        }
+        place->send(kStudy, packet);
+    }
+    auto way = open_to(two.lap, kStudy, 10s);
+    expect(fatal(way.has_value())) << (way ? "" : way.error());
+    expect((*way)->write("after all that") && eq(all_of(**way, 14), std::string{"after all that"}));
 }};
 
 // Somebody types while a file goes over the same connection, on a line that loses one datagram of a hundred.

@@ -367,6 +367,7 @@ struct Ferry::Impl {
     std::map<std::string, Quic::Conn, std::less<>>        datagrams_to;          // the connection to a node by datagrams
     std::map<std::string, Clock::time_point, std::less<>> sought_direct;         // when a direct way to a node was sought last
     std::map<std::string, std::string, std::less<>>       through_which;         // and through which node that was said
+    std::set<std::string, std::less<>>   answers_direct;                        // the nodes whose direct way is being tried here
     std::deque<net::address>             ours_lately;                           // the addresses this node was come to at, or went from
     std::unique_ptr<Punch>               punch;                                 // with `quic`, and set once: both or neither
     std::unique_ptr<Quic>                quic;
@@ -785,8 +786,15 @@ struct Ferry::Impl {
     void directs(Lines& lines, const std::string& peer, const Json& first, const std::string& relay) {
         const auto secret = oself::text_in(first, "secret");
         if (!has_datagrams() || !system.shows(peer) || !secret || !openself::is_digest(*secret)) return static_cast<void>(lines.say(refuses(no::unknown)));
+        // One at a time for each: what one asks for is sent to addresses of its choosing.
+        if (const std::scoped_lock held{lock}; !answers_direct.insert(peer).second) return static_cast<void>(lines.say(refuses(no::full)));
+        answers(lines, peer, *secret, first, relay);
+        const std::scoped_lock held{lock};
+        answers_direct.erase(peer);
+    }
+    void answers(Lines& lines, const std::string& peer, const std::string& secret, const Json& first, const std::string& relay) {
         const auto ours = addresses_here(relay);
-        const auto go   = punch->go(*secret, addresses_in(first, ours));    // what it asks from now on is answered
+        const auto go   = punch->go(secret, addresses_in(first, ours));    // what it asks from now on is answered
         if (!lines.say({{"ok", true}, {"at", ours}})) return;
         if (const auto found = punch->check(*go, openferry::checking, ends.get_token()))
             if (const auto on = datagrams_of(peer)) quic->is_at(*on, *found);

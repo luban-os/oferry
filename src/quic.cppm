@@ -77,7 +77,9 @@ using Name  = std::string;    // of a connection: what is at the head of its dat
 
 constexpr std::size_t   kDatagram = 1200, kName = 12, kTag = 16, kIv = 12;
 constexpr std::size_t   kHolds   = std::size_t{1} << 19;    // of a stream, written and not yet taken there
-constexpr std::uint64_t kWindow  = std::uint64_t{1} << 20, kWindows = std::uint64_t{1} << 23;    // of a stream; of a connection, at first
+// Of a stream and of a connection: at first, what a stranger can make this keep; and what they grow to where what comes is read quickly.
+constexpr std::uint64_t kWindow  = std::uint64_t{1} << 18, kWindows = std::uint64_t{1} << 20;
+constexpr std::uint64_t kWidest  = std::uint64_t{1} << 23;    // of a stream; of a connection, twice this
 constexpr std::uint64_t kStreams = 256;
 // Strangers begin connections: so many at once, of one address, and of those that have not yet answered.
 constexpr std::size_t   kConnections = 256, kFromOne = 16, kBeginning = 64;
@@ -114,7 +116,8 @@ bool renamed(std::span<std::uint8_t> datagram, std::uint32_t from, std::uint32_t
         ngtcp2_pkt_hd hd {};
         const auto head = ngtcp2_pkt_decode_hd_long(&hd, packet, datagram.size() - at);
         write(packet + 1, to);
-        if (head < 0) break;    // the transport refuses it
+        // One that does not read, or says more of itself than there is, is refused by the transport.
+        if (head < 0 || hd.len > datagram.size() - at - static_cast<std::size_t>(head)) break;
         at += static_cast<std::size_t>(head) + hd.len;
     }
     return true;
@@ -469,7 +472,7 @@ struct Quic::Impl : std::enable_shared_from_this<Quic::Impl> {
         how.max_tx_udp_payload_size = kDatagram;
         how.no_pmtud         = 1;    // what a network does to larger ones is not told here
         how.handshake_timeout = ns(std::chrono::seconds{10});
-        how.max_stream_window = kWindows, how.max_window = 4 * kWindows;
+        how.max_stream_window = kWidest, how.max_window = 2 * kWidest;
         ngtcp2_transport_params takes {};
         q::ngtcp2_transport_params_default(&takes);
         takes.initial_max_stream_data_bidi_local = takes.initial_max_stream_data_bidi_remote = kWindow;
@@ -572,7 +575,8 @@ struct Quic::Impl : std::enable_shared_from_this<Quic::Impl> {
             sends(c, std::span{out}.first(static_cast<std::size_t>(n)));
         }
         ngtcp2_conn_update_pkt_tx_time(c.quic, at);
-        if (ngtcp2_conn_get_expiry2(c.quic) < waits) udp->wake();
+        // Whoever receives looks at the times itself; another thread tells it that one came closer.
+        if (std::this_thread::get_id() != runs.get_id() && ngtcp2_conn_get_expiry2(c.quic) < waits) udp->wake();
     }
 
     void hears(std::span<std::byte> datagram, const Endpoint& from) {
