@@ -1,12 +1,15 @@
-// Nodes that send one another letters: in one program, over ways that are no network, and over TCP on this computer.
+// Nodes that send one another letters: in one program, over ways that are no network, over TCP on this computer, and by datagrams over the tests'
+// network (tests/support), where they are behind routers.
 import std;
 import luban.oferry;
+import luban.oferry.testing.net;
 import mcpplibs.mtest;
 
 using namespace mcpplibs::mtest;
 namespace oferry = luban::oferry;
 namespace oself  = luban::oself;
 namespace fs     = std::filesystem;
+namespace net    = mcpplibs::os::net;
 using oferry::Json;
 using oferry::Letter;
 using oferry::milliseconds;
@@ -25,6 +28,19 @@ bool eventually(const std::function<bool()>& is, milliseconds most = 20s) {
     return is();
 }
 
+// A place on the test's network, as oferry takes datagrams.
+class Place final : public oferry::Udp {
+public:
+    explicit Place(std::unique_ptr<oferry::testing::Net::Place> of) : of_(std::move(of)) {}
+    oferry::Endpoint here() const override { return of_->here(); }
+    void send(const oferry::Endpoint& to, std::span<const std::byte> bytes) override { of_->send(to, bytes); }
+    std::optional<std::size_t> receive(std::span<std::byte> into, oferry::Endpoint& from, std::chrono::nanoseconds most) override { return of_->receive(into, from, most); }
+    void wake() override { of_->wake(); }
+
+private:
+    std::unique_ptr<oferry::testing::Net::Place> of_;
+};
+
 // Which node is reached at which address, and by whom not.
 struct World {
     std::mutex                                       lock;
@@ -32,6 +48,7 @@ struct World {
     std::set<std::pair<std::string, std::string>>    apart;    // (from, to): that way there is none
     std::set<std::pair<std::string, std::string>>    silent;   // and nobody says so: it is waited for in vain
     std::vector<std::string>                         seen;     // all bytes that went anywhere
+    std::map<std::string, oferry::Endpoint>          answering;    // where datagrams reach the nodes that others come to
 
     void separate(const std::string& from, const std::string& to) {
         const std::scoped_lock held{lock};
@@ -48,6 +65,11 @@ class Memory final : public oferry::Maker {
 public:
     Memory(World& world, std::string self) : world_(world), self_(std::move(self)) {}
     std::string_view by() const override { return "memory"; }
+    std::vector<oferry::Endpoint> datagrams(std::string_view to) override {
+        const std::scoped_lock held{world_.lock};
+        const auto it = world_.answering.find(std::string{to});
+        return it == world_.answering.end() ? std::vector<oferry::Endpoint>{} : std::vector{it->second};
+    }
     std::expected<oferry::Way, std::string> reach(std::string_view to, milliseconds most, std::stop_token enough) override {
         {
             std::unique_lock held{world_.lock};
@@ -99,6 +121,15 @@ public:
     std::vector<std::pair<std::string, std::string>> back;                              // what is to be sealed again, or is over
     std::map<std::string, std::string> things;
     std::vector<oferry::At>  where;
+    // Its datagrams, where it has some: on the test's network, behind a router or not; and whether others come to it there.
+    struct Datagrams {
+        oferry::testing::Net*                    net { nullptr };
+        oferry::Endpoint                         at;
+        std::shared_ptr<oferry::testing::Router> behind;
+        bool                                     answers { false };
+    };
+    Datagrams                datagrams;
+    std::atomic<bool>        slow { false };    // what is fetched of it comes a piece at a time
     std::unique_ptr<oferry::Ferry> ferry;
 
     Computer(World& world, std::string name)
@@ -117,7 +148,9 @@ public:
         makers.push_back(std::make_unique<Memory>(world, called));
         makers.push_back(oferry::tcp());
         ferry = std::make_unique<oferry::Ferry>(root, *this, std::move(makers), bounds);
+        if (datagrams.net) ferry->datagrams(std::make_unique<Place>(datagrams.net->at(datagrams.at, datagrams.behind)), datagrams.answers);
         const std::scoped_lock held{world.lock};
+        if (datagrams.answers) world.answering[called] = datagrams.at;
         world.at[called] = ferry.get();
     }
     void away() {
@@ -127,7 +160,7 @@ public:
         }
         ferry.reset();
     }
-    static oferry::Bounds quick() { return {.opens = 5s, .answers = 5s, .again = 100ms, .seldom = 400ms, .looks = 1s, .settles = 0ms}; }
+    static oferry::Bounds quick() { return {.opens = 5s, .answers = 5s, .again = 100ms, .seldom = 400ms, .looks = 1s, .settles = 0ms, .direct_again = 500ms}; }
 
     // The card of somebody, and of the nodes of their inbox, lay beside a work.
     void meets(Computer& other, bool agent_too = true) {
@@ -213,7 +246,8 @@ public:
     std::optional<oferry::Content> content(std::string_view, std::string_view digest) override {
         const auto it = things.find(std::string{digest});
         if (it == things.end()) return std::nullopt;
-        return oferry::Content{it->second.size(), [left = it->second]() mutable {
+        return oferry::Content{it->second.size(), [this, left = it->second]() mutable {
+            if (slow) std::this_thread::sleep_for(20ms);
             auto piece = left.substr(0, 100'000);
             left.erase(0, piece.size());
             return piece;
@@ -222,7 +256,7 @@ public:
     std::function<void(oferry::Way)> bus(std::string_view) override {
         return [](oferry::Way way) {
             oferry::Lines lines{std::move(way)};
-            while (const auto line = lines.line(5s)) static_cast<void>(lines.write("heard " + *line + "\n"));
+            while (const auto line = lines.line(60s)) static_cast<void>(lines.write("heard " + *line + "\n"));
         };
     }
 
@@ -1151,4 +1185,198 @@ UTest Contacts__ANetworkGrowsByWorkTogether{"Contacts.ANetworkGrowsByWorkTogethe
     for (int i = 0; i < kNodes / 10; ++i) off[random() % kNodes] = true;
     const double after = share(true);
     expect(before > 0.999 && after > 0.999) << before << " " << after << "; a node knows " << all / kNodes << ", " << most << " at most";
+}};
+
+namespace {
+
+using oferry::testing::Filter;
+using oferry::testing::Mapping;
+using Router = oferry::testing::Router;
+
+oferry::Endpoint on_the_network(std::string_view text) { return *oferry::Endpoint::parse(text); }
+std::shared_ptr<Router> home(std::string_view outside, Mapping mapping, Filter filter) {
+    return std::make_shared<Router>(net::address::parse(outside).value(), mapping, filter);
+}
+std::shared_ptr<Router> firewall() { return std::make_shared<Router>(std::nullopt, Mapping::same, Filter::port); }
+
+// Two nodes of one owner, each in its home, and a third that both reach, which relays and says where they are seen. Neither of the two comes to
+// the other by an address.
+struct Homes {
+    World                world;
+    oferry::testing::Net network;
+    Computer             a { world, "a" }, b { world, "b" }, office { world, "office" };
+
+    // Without `both`, the second has no datagrams; without routers at all, none of the two have them yet.
+    Homes(std::shared_ptr<Router> one, std::shared_ptr<Router> other, oferry::testing::Weather weather = {}, bool both = true, bool six = false) : network(weather) {
+        office.relay = true;
+        a.in_domain  = {b.is.name()};
+        b.in_domain  = {a.is.name()};
+        b.inboxes    = {office.is.name()};
+        if (one) office.datagrams = {&network, on_the_network(six ? "[2001:db8::1]:7411" : "203.0.113.1:7411"), {}, true};
+        if (one) a.datagrams = {&network, on_the_network(six ? "[2001:db8:1::2]:7411" : "10.0.0.2:7411"), one, false};
+        if (one && both) b.datagrams = {&network, on_the_network(six ? "[2001:db8:2::2]:7411" : "10.0.1.2:7411"), std::move(other), false};
+        a.there(), b.there(), office.there();
+        a.meets(office, false), a.meets(b), b.meets(office, false);
+        world.separate("a", "b"), world.separate("b", "a"), world.separate("office", "a"), world.separate("office", "b");
+        b.ferry->changed();
+        expect(fatal(eventually([&] { return b.ferry->stands().inboxes.size() == 1; })));
+    }
+    // How `from` reaches `to` now; nothing: it has no path there.
+    static std::optional<oferry::Ferry::Reached> reaches(Computer& from, Computer& to) {
+        const auto all = from.ferry->stands().reaches;
+        const auto it  = all.find(to.is.name());
+        return it == all.end() ? std::nullopt : std::optional{it->second};
+    }
+    bool directly() {
+        const auto there = reaches(a, b), back = reaches(b, a);
+        return there && back && there->by == oferry::Ferry::By::datagrams && back->by == oferry::Ferry::By::datagrams;
+    }
+};
+
+// A bus path over which lines are typed, each heard before the next: what came is what was said, once and in turn.
+struct Typing {
+    oferry::Lines lines;
+    int           n { 0 };
+    milliseconds  longest { 0 };
+
+    explicit Typing(oferry::Way way) : lines(std::move(way)) {}
+    void one(milliseconds most = 20s) {
+        const auto from = std::chrono::steady_clock::now();
+        expect(fatal(lines.write(std::format("{}\n", n))));
+        const auto came = lines.line(most);
+        expect(fatal(came.has_value() && *came == std::format("heard {}", n))) << n << came.value_or("nothing");
+        longest = std::max(longest, std::chrono::duration_cast<milliseconds>(std::chrono::steady_clock::now() - from));
+        ++n;
+    }
+    void some(int many) {
+        for (int i = 0; i < many; ++i) one();
+    }
+    void until(const std::function<bool()>& is, milliseconds most = 20s) {
+        for (const auto by = std::chrono::steady_clock::now() + most; !is() && std::chrono::steady_clock::now() < by; std::this_thread::sleep_for(5ms)) one();
+        expect(fatal(is()));
+    }
+};
+
+Typing bus(Homes& homes) {
+    auto way = homes.a.ferry->open(homes.b.is.name(), openferry::For::bus);
+    expect(fatal(way.has_value())) << (way ? "" : way.error());
+    return Typing{std::move(*way)};
+}
+
+// They meet, and what was typed over the relay goes on directly; or it stays relayed, and nothing of it breaks.
+void meet(std::shared_ptr<Router> one, std::shared_ptr<Router> other, bool direct, bool six = false) {
+    Homes  homes { std::move(one), std::move(other), {}, true, six };
+    Typing typed = bus(homes);
+    typed.some(5);
+    if (direct) typed.until([&] { return homes.directly(); });
+    else {
+        std::this_thread::sleep_for(openferry::checking + 1s);
+        const auto is = Homes::reaches(homes.a, homes.b);
+        expect(fatal(is.has_value())) << "the path is there";
+        expect(is->by == oferry::Ferry::By::relayed && eq(is->relay, homes.office.is.name()));
+    }
+    typed.some(50);
+}
+
+}  // namespace
+
+UTest Ferry__ARelayedPathGoesOnDirectly{"Ferry.ARelayedPathGoesOnDirectly", clause{"OFERRY-DIRECT"}, [] {
+    Homes homes { home("198.51.100.1", Mapping::same, Filter::port), home("198.51.100.2", Mapping::same, Filter::port), {.delay = 5ms, .loss = 0.01} };
+    std::string large(3'000'000, 'z');
+    for (std::size_t i = 0; i < large.size(); i += 89) large[i] = static_cast<char>(i);
+    homes.b.things[oself::sha256(large)] = large;
+    homes.b.slow = true;
+    const auto paths = homes.office.ferry->stands().paths;
+    Typing typed = bus(homes);
+    const auto first = Homes::reaches(homes.a, homes.b);
+    expect(fatal(first.has_value()));
+    expect(first->by == oferry::Ferry::By::relayed && eq(first->relay, homes.office.is.name()));
+    // What is under way goes on as the way changes: lines that are typed, and much that is fetched.
+    std::jthread fetches {[&] {
+        std::string got;
+        const auto  done = homes.a.ferry->fetch(homes.b.is.name(), oself::sha256(large), 4'000'000, [&](std::string_view piece) { got += piece; return true; });
+        expect(done.has_value() && got == large) << (done ? "" : done.error());
+    }};
+    typed.until([&] { return homes.directly(); });
+    typed.some(100);
+    fetches.join();
+    // The relay sees what went over it end, and is needed no more.
+    expect(eventually([&] { return homes.office.ferry->stands().paths <= paths + 1; })) << homes.office.ferry->stands().paths << paths;
+    homes.office.away();
+    typed.some(100);
+    expect(typed.longest < 2s) << typed.longest.count();
+    const auto now = Homes::reaches(homes.a, homes.b);
+    expect(fatal(now.has_value()));
+    expect(now->by == oferry::Ferry::By::datagrams && now->round >= 5ms && now->relay.empty());
+    // A path that is opened from now on takes the direct way.
+    Typing again = bus(homes);
+    again.some(20);
+}};
+
+UTest Ferry__HomesThatTranslateAlikeMeet{"Ferry.HomesThatTranslateAlikeMeet", clause{"OFERRY-DIRECT"}, [] {
+    meet(home("198.51.100.1", Mapping::same, Filter::any), home("198.51.100.2", Mapping::same, Filter::any), true);
+    meet(home("198.51.100.1", Mapping::same, Filter::address), home("198.51.100.2", Mapping::same, Filter::address), true);
+    meet(home("198.51.100.1", Mapping::same, Filter::port), home("198.51.100.2", Mapping::same, Filter::port), true);
+}};
+
+// One that gives each it sends to another port is met by what the other's router lets in from any port of an address it sent to.
+UTest Ferry__ASymmetricRouterOnOneSideIsPassed{"Ferry.ASymmetricRouterOnOneSideIsPassed", clause{"OFERRY-DIRECT"}, [] {
+    meet(home("198.51.100.1", Mapping::each, Filter::port), home("198.51.100.2", Mapping::same, Filter::address), true);
+    meet(home("198.51.100.1", Mapping::same, Filter::address), home("198.51.100.2", Mapping::each, Filter::port), true);
+}};
+
+// Where both do, or one does and the other lets in only from the port it sent to, nobody can know where the other is seen.
+UTest Ferry__WhatCannotMeetStaysRelayed{"Ferry.WhatCannotMeetStaysRelayed", clause{"OFERRY-DIRECT"}, [] {
+    // Each waits for the checks to be over; the two do so at once.
+    const std::jthread both {[] { meet(home("198.51.100.1", Mapping::each, Filter::port), home("198.51.100.2", Mapping::each, Filter::port), false); }};
+    meet(home("198.51.100.1", Mapping::each, Filter::port), home("198.51.100.2", Mapping::same, Filter::port), false);
+}};
+
+UTest Ferry__ByIpv6ThroughFirewalls{"Ferry.ByIpv6ThroughFirewalls", clause{"OFERRY-DIRECT"}, [] { meet(firewall(), firewall(), true, true); }};
+
+// A router forgets what it had: both routers refuse what was under way, and the two find one another again through the relay.
+UTest Ferry__ARouterThatForgetsIsPassedAgain{"Ferry.ARouterThatForgetsIsPassedAgain", clause{"OFERRY-DIRECT"}, [] {
+    auto  one = home("198.51.100.1", Mapping::same, Filter::port);
+    Homes homes { one, home("198.51.100.2", Mapping::same, Filter::port) };
+    Typing typed = bus(homes);
+    typed.until([&] { return homes.directly(); });
+    one->rebinds();
+    typed.one(25s);
+    typed.some(20);
+    expect(homes.directly());
+}};
+
+// The same over the datagrams of this system, on this computer: they are seen at a loopback address, and meet there.
+UTest Ferry__OverTheSystemsDatagramsTheyMeet{"Ferry.OverTheSystemsDatagramsTheyMeet", clause{"OFERRY-DIRECT"}, [] {
+    Homes homes { nullptr, nullptr, {}, false };    // without those of the tests' network
+    for (auto* one : {&homes.a, &homes.b, &homes.office}) {
+        auto sockets = oferry::udp();
+        expect(fatal(sockets.has_value())) << (sockets ? "" : sockets.error());
+        if (one == &homes.office) {
+            const std::scoped_lock held{homes.world.lock};
+            homes.world.answering["office"] = {net::address::loopback_v4(), (*sockets)->here().port};
+        }
+        one->ferry->datagrams(std::move(*sockets), one == &homes.office);
+    }
+    Typing typed = bus(homes);
+    typed.until([&] { return homes.directly(); });
+    typed.some(20);
+}};
+
+UTest Ferry__WithoutDatagramsOrLeaveItIsAsBefore{"Ferry.WithoutDatagramsOrLeaveItIsAsBefore", clause{"OFERRY-DIRECT"}, clause{"OFERRY-RELAY"}, [] {
+    for (const bool has : {false, true}) {
+        Homes homes { home("198.51.100.1", Mapping::same, Filter::port), home("198.51.100.2", Mapping::same, Filter::port), {}, has };
+        // The second: it has them, and does not show the other where it is.
+        if (has) {
+            const std::scoped_lock held{homes.b.lock};
+            homes.b.in_domain.clear();
+        }
+        Typing typed = bus(homes);
+        typed.some(5);
+        std::this_thread::sleep_for(1s);
+        const auto is = Homes::reaches(homes.a, homes.b);
+        expect(fatal(is.has_value()));
+        expect(is->by == oferry::Ferry::By::relayed);
+        typed.some(20);
+    }
 }};

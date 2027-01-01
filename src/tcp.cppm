@@ -4,6 +4,7 @@ export module luban.oferry.tcp;
 
 import std;
 export import luban.oferry.stream;
+export import luban.oferry.udp;
 
 export namespace luban::oferry {
 
@@ -13,6 +14,8 @@ public:
     virtual std::string_view                by() const = 0;
     // Within `most`, and not after `enough`; else why not, in a line.
     virtual std::expected<Way, std::string> reach(std::string_view to, milliseconds most, std::stop_token enough = {}) = 0;
+    // Where datagrams reach whoever listens at `to` (openferry 5.8); nowhere, where this way has none.
+    virtual std::vector<Endpoint>           datagrams(std::string_view) { return {}; }
 };
 
 // The addresses of a name of the DNS; without it a node is reached by its address alone.
@@ -67,6 +70,10 @@ public:
     }
     bool write(std::string_view bytes) override { return of_.write(bytes).has_value(); }
     void end() override { of_.shutdown(); }
+    std::string here() const override {
+        const auto at = net::local(of_);
+        return at ? at->address.to_string() : std::string{};
+    }
 
 private:
     ipc::connection of_;
@@ -85,14 +92,17 @@ class Tcp final : public Maker {
 public:
     explicit Tcp(Resolve resolve) : resolve_(std::move(resolve)) {}
     std::string_view by() const override { return "tcp"; }
+    std::vector<Endpoint> datagrams(std::string_view to) override {
+        const auto place = place_in(to);
+        std::vector<Endpoint> out;
+        if (place)
+            for (const auto& address : addresses(place->host)) out.push_back({address, place->port});
+        return out;
+    }
     std::expected<Way, std::string> reach(std::string_view to, milliseconds most, std::stop_token enough) override {
         const auto place = place_in(to);
         if (!place) return std::unexpected("it is no address");
-        std::vector<net::address> all;
-        if (const auto is = net::address::parse(place->host)) all.push_back(*is);
-        else if (resolve_)
-            for (const auto& one : resolve_(place->host))
-                if (const auto found = net::address::parse(one)) all.push_back(*found);
+        const auto  all = addresses(place->host);
         std::string why = "its name has no address";
         for (const auto until = std::chrono::steady_clock::now() + most; const auto& address : all) {
             auto tried = std::make_shared<Tried>();
@@ -114,6 +124,15 @@ public:
     }
 
 private:
+    std::vector<net::address> addresses(const std::string& host) const {
+        std::vector<net::address> out;
+        if (const auto is = net::address::parse(host)) out.push_back(*is);
+        else if (resolve_)
+            for (const auto& one : resolve_(host))
+                if (const auto found = net::address::parse(one)) out.push_back(*found);
+        return out;
+    }
+
     Resolve resolve_;
 };
 

@@ -20,3 +20,5 @@ OFERRY-CONTENT
 OFERRY-PAIRING
 # whatever strangers send, a node goes on, and what they bring has a bound that is theirs
 OFERRY-STRANGERS
+# two that are each behind a router come to reach one another directly, and what was under way goes on over that
+OFERRY-DIRECT
