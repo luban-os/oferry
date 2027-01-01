@@ -8,6 +8,7 @@ export import luban.oferry.contacts;
 export import luban.oferry.letters;
 export import luban.oferry.pairing;
 export import luban.oferry.tcp;
+export import luban.oferry.udp;
 
 export namespace luban::oferry {
 
@@ -51,6 +52,8 @@ public:
     // card, its time is over and nobody took it.
     virtual void                            went(const Letter&, std::string_view) {}
     virtual void                            stays(const Letter&, std::string_view) {}
+    // Whether another node may learn the addresses this one is at, to come to it directly (openferry 5.10).
+    virtual bool                            shows(std::string_view node) { return std::ranges::contains(domain().nodes, node); }
     // For a node that asks: what goes with a statement, and the bus of this system. Nothing: it is not for that one.
     virtual std::optional<Content>          content(std::string_view, std::string_view) { return std::nullopt; }
     virtual std::function<void(Way)>        bus(std::string_view) { return {}; }
@@ -68,6 +71,7 @@ struct Bounds {
     milliseconds  again { std::chrono::seconds{2} }, seldom { std::chrono::hours{1} };
     milliseconds  looks { std::chrono::minutes{1} };                                      // between looks at what is over
     milliseconds  settles { std::chrono::minutes{10} };                                   // after a start, and after the clock was set, nothing is over for so long
+    milliseconds  direct_again { std::chrono::minutes{1} };                               // between two goes at a direct way to a node
 };
 
 class Ferry {
@@ -77,6 +81,9 @@ public:
 
     // Somebody opened it: who they are and what for is seen to on a thread of its own.
     void                                    came(Way raw);
+    // Datagrams at a port (openferry 5.8), by which nodes are reached directly where no TCP connection can be made. `answers`: others come there
+    // too, and whoever asks is told where it is seen (5.9). Given once; without it every path is over a maker.
+    void                                    datagrams(std::unique_ptr<Udp> at, bool answers);
     // Where one of the domain says that it listens (`Link`).
     void                                    heard(std::string at);
     // Whether a node of the domain was found nowhere yet; and those that were found on the link, or where a person said, also before a start.
@@ -107,11 +114,20 @@ public:
     struct Why {
         std::string node, why;
     };
+    // How a node is reached now, the best of the paths to it first: at an address; by datagrams, directly; through a node. And how long a word to
+    // it and one back take.
+    enum class By : std::uint8_t { direct, datagrams, relayed };
+    struct Reached {
+        By                        by { By::direct };
+        std::string               relay;    // the node it is reached through, where it is relayed
+        std::chrono::microseconds round {};
+    };
     struct Stands {
         std::size_t waiting { 0 }, kept { 0 }, paths { 0 }, contacts { 0 };    // letters that wait to go; that wait for others
         std::vector<std::string> inboxes;                                         // where this node waits now
         std::map<std::string, Why> why;                                           // by whom a letter is to: what became of it when it was tried last
         std::map<std::string, milliseconds> clocks;                               // the nodes there is no path to for that, and how far theirs is ahead
+        std::map<std::string, Reached> reaches;                                    // the nodes there is a path to now
     };
     Stands                                  stands() const;
 
@@ -126,6 +142,9 @@ private:
 module :private;
 
 import mcpplibs.mwrap.libsodium;
+import mcpplibs.os.net;
+import luban.oferry.punch;
+import luban.oferry.quic;
 
 namespace luban::oferry {
 
@@ -133,6 +152,8 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 namespace no = openferry::no;
+namespace net = mcpplibs::os::net;
+using By = Ferry::By;
 
 constexpr std::size_t kAtATime = 64;      // letters in one answer
 constexpr std::size_t kAsked = 8;         // nodes a question is passed on to
@@ -145,6 +166,9 @@ constexpr auto        kMeetsAgain = std::chrono::seconds{1};    // between two g
 constexpr auto        kSeeks = std::chrono::seconds{2};     // one that is asked for on the link answers within this, or is not there
 constexpr auto        kClocks = std::chrono::minutes{10};   // so long a node whose clock was another is known by that: who waits asks more often
 constexpr auto        kSlept = std::chrono::seconds{30};    // the clock went on by so much more than this program did, or by less: it was set
+constexpr auto        kSeen = std::chrono::milliseconds{600};    // so long is waited to be told where this node is seen
+constexpr std::size_t kServers = 4, kAddresses = 8;              // asked where this node is seen; and of those it was come to at lately, kept
+const std::string     kOn {"\0\0", 2};    // with which a stream begins that a path goes on over, and what each side says of it then (openferry 5.11)
 
 // Every stream there is, so that all of them can be ended at once.
 class Streams {
@@ -177,22 +201,11 @@ public:
     std::optional<std::size_t> read(std::span<char> into, milliseconds most) override { return of_->read(into, most); }
     bool write(std::string_view bytes) override { return of_->write(bytes); }
     void end() override { of_->end(); }
+    std::string here() const override { return of_->here(); }
 
 private:
     Way                      of_;
     std::shared_ptr<Streams> by_;
-};
-
-// One that others may end while it is read.
-class Shared final : public Stream {
-public:
-    explicit Shared(std::shared_ptr<Stream> of) : of_(std::move(of)) {}
-    std::optional<std::size_t> read(std::span<char> into, milliseconds most) override { return of_->read(into, most); }
-    bool write(std::string_view bytes) override { return of_->write(bytes); }
-    void end() override { of_->end(); }
-
-private:
-    std::shared_ptr<Stream> of_;
 };
 
 // Threads that end by themselves; whoever ends the crew has ended what they wait for.
@@ -255,6 +268,45 @@ struct Due {
     Ferry::Why        why;    // it did not go
 };
 
+// How a path came to be: at an address, by datagrams over the connection `on`, or through the node `relay`.
+struct Came {
+    By          by { By::direct };
+    std::string relay;
+    Quic::Conn  on { 0 };
+};
+struct Won {
+    std::unique_ptr<Path> path;
+    Came                  how;
+};
+// A path there is, for as long as it is: what it goes by, and whether this node opened it.
+struct Held {
+    std::weak_ptr<Course>     course;
+    std::string               node;
+    Came                      how;
+    bool                      opened { false }, moving { false };    // the second: it goes on over another stream, or did
+    std::chrono::microseconds round {};
+};
+// What another node can be sent datagrams at: a port of one computer.
+bool can_be_sent_to(const Endpoint& at) {
+    if (at.port == 0 || at.address.is_unspecified() || at.address.is_link_local()) return false;
+    const auto first = at.address.bytes().front();
+    return at.address.is_v4() ? first < 224 : first != 0xff;
+}
+// The addresses another says it is at, as far as they can be used: its word, so within bounds. One of this computer is of use where this node
+// has such a one as well.
+std::vector<Endpoint> addresses_in(const Json& said, const std::vector<std::string>& ours) {
+    const bool local = std::ranges::any_of(ours, [](const std::string& one) { const auto at = Endpoint::parse(one); return at && at->address.is_loopback(); });
+    std::vector<Endpoint> out;
+    const auto            at = said.is_object() ? said.find("at") : said.end();
+    if (at == said.end() || !at->is_array()) return out;
+    for (const auto& one : *at) {
+        if (out.size() >= openferry::addresses || !one.is_string() || one.get<std::string>().size() > 64) continue;
+        const auto is = Endpoint::parse(one.get<std::string>());
+        if (is && can_be_sent_to(*is) && (local || !is->address.is_loopback())) out.push_back(*is);
+    }
+    return out;
+}
+
 Json yes() { return {{"ok", true}}; }
 Json refuses(std::string_view why) { return {{"no", why}}; }
 bool is_yes(const std::optional<Json>& answer) { return answer && is_so(*answer, "ok"); }
@@ -305,12 +357,21 @@ struct Ferry::Impl {
     std::map<std::string, std::set<std::string>, std::less<>>     fetched;     // for whom letters were asked for, by the node that keeps them
     std::map<std::string, std::weak_ptr<Stream>, std::less<>>     holds;       // the paths on which this node waits
     std::map<std::string, std::size_t, std::less<>>               paths;       // that others opened, by whom
+    std::map<std::string, std::size_t>                            nobody_yet;  // of those by datagrams, which proved nothing so far, by address
     std::map<std::string, std::pair<Clock::time_point, int>, std::less<>> passed_on;
     std::map<std::string, std::pair<milliseconds, Clock::time_point>, std::less<>> clocks;    // the nodes whose are another, by how much, and when that was seen
     std::set<std::string>                waits_at, waiting;                    // inboxes: seen to; where the wait stands
     std::uint64_t                        changes { 0 };
     std::shared_ptr<Pairing>             pairing;
     std::map<std::string, std::shared_ptr<Pairing>> meeting;                    // where a path to pair by is being opened, or stands, and for which
+    std::vector<Held>                    standing;                              // the paths there are
+    std::map<std::string, Quic::Conn, std::less<>>        datagrams_to;          // the connection to a node by datagrams
+    std::map<std::string, Clock::time_point, std::less<>> sought_direct;         // when a direct way to a node was sought last
+    std::map<std::string, std::string, std::less<>>       through_which;         // and through which node that was said
+    std::set<std::string, std::less<>>   answers_direct;                        // the nodes whose direct way is being tried here
+    std::deque<net::address>             ours_lately;                           // the addresses this node was come to at, or went from
+    std::unique_ptr<Punch>               punch;                                 // with `quic`, and set once: both or neither
+    std::unique_ptr<Quic>                quic;
 
     std::stop_source                     ends;
     Crew                                 crew;
@@ -338,6 +399,7 @@ struct Ferry::Impl {
         streams->end();
         crew.join();
         carries.join();
+        quic.reset();    // before what it tells of is gone
     }
 
     Way  seen(Way of) { return std::make_unique<Seen>(std::move(of), streams); }
@@ -413,6 +475,18 @@ struct Ferry::Impl {
     // Whether nothing says that it is to be reached: no address, or none that answered lately.
     bool is_cold_node(std::string_view node) { return std::ranges::all_of(places(node), [&](const At& at) { return is_cold(at.to); }); }
 
+    // What a socket of IPv6 says of an IPv4 address is that one.
+    void was_at(const Stream& way) {
+        const auto parsed = net::address::parse(way.here());
+        if (!parsed) return;
+        auto address = *parsed;
+        if (const auto b = address.bytes(); address.is_v4_mapped()) address = net::address::v4(b[12], b[13], b[14], b[15]);
+        const std::scoped_lock held{lock};
+        std::erase(ours_lately, address);
+        ours_lately.push_front(address);
+        if (ours_lately.size() > kAddresses) ours_lately.pop_back();
+    }
+
     std::expected<std::unique_ptr<Path>, std::string> at(const At& to, const std::string& node) {
         const auto maker = std::ranges::find(makers, to.by, [](const auto& m) { return m->by(); });
         auto       since = [&] { const std::scoped_lock held{lock}; return tried.emplace(to.to, Clock::now()); }();
@@ -428,17 +502,31 @@ struct Ferry::Impl {
             }
         }
         if (!way) return std::unexpected(std::move(way.error()));
+        was_at(**way);
         return over_it(seen(std::move(*way)), node);
     }
-    using Paths = Tries<std::unique_ptr<Path>>;
+    using Paths = Tries<Won>;
+    static std::expected<Won, std::string> won(std::expected<std::unique_ptr<Path>, std::string> path, Came how = {}) {
+        if (!path) return std::unexpected(std::move(path.error()));
+        return Won{std::move(*path), std::move(how)};
+    }
     void add_direct(Paths& into, const std::string& node, bool colds) {
         for (auto& to : places(node))
-            if (is_cold(to.to) == colds) into.push_back([this, to = std::move(to), node] { return at(to, node); });
+            if (is_cold(to.to) == colds) into.push_back([this, to = std::move(to), node] { return won(at(to, node)); });
     }
     std::expected<std::unique_ptr<Path>, std::string> direct(std::string_view node) {
         Paths tries;
         for (const bool colds : {false, true}) add_direct(tries, std::string{node}, colds);
-        return tries.empty() ? std::unexpected("it does not say where it is") : first_of(std::move(tries), {});
+        if (tries.empty()) return std::unexpected("it does not say where it is");
+        auto is = first_of(std::move(tries), {});
+        if (!is) return std::unexpected(std::move(is.error()));
+        return std::move(is->path);
+    }
+    // Over a stream of its own that one that both reach joins to one of that node's.
+    std::expected<std::unique_ptr<Path>, std::string> through(const std::string& relay, const std::string& node) {
+        auto to = opened(direct(relay), openferry::For::relay, {{"to", node}});
+        if (!to) return std::unexpected(std::move(to.error()));
+        return over_it(std::move(*to), node);
     }
 
     // Over a stream to it, or one that another node joined to one of that node's.
@@ -461,25 +549,36 @@ struct Ferry::Impl {
         const auto it = clocks.find(node);
         return it != clocks.end() && Clock::now() - it->second.second < kClocks;
     }
-    std::unique_ptr<Path> answered(Way way) {
-        auto path = answer_path(std::move(way), proof, system.now(), bounds.opens);
-        if (!path) static_cast<void>(has_another_clock(path.error()));
-        return path ? std::move(*path) : nullptr;
+    std::unique_ptr<Path> answered(Way way, const Came& how, milliseconds most) {
+        auto path = answer_path(std::move(way), proof, system.now(), most);
+        if (!path) {
+            static_cast<void>(has_another_clock(path.error()));
+            return nullptr;
+        }
+        enters(**path, how, false);
+        if (how.by == By::datagrams) reached((*path)->name(), how.on);
+        return std::move(*path);
     }
     // By every way there is to it: it waits here; where it is; through one that both reach, where it takes its letters or one of this
     // node's own; where it says that it is now, for one of its own that is asked for on the link; where a newer card of it says so; and
     // where it did not answer lately.
-    std::expected<std::unique_ptr<Path>, std::string> any_way(const std::string& node) {
+    std::expected<Won, std::string> any_way(const std::string& node) {
         Paths tries;
         const auto own = system.domain().nodes;
         {
             const std::scoped_lock held{lock};
-            if (waiters.contains(node)) tries.push_back([this, node]() -> std::expected<std::unique_ptr<Path>, std::string> {
+            if (waiters.contains(node)) tries.push_back([this, node]() -> std::expected<Won, std::string> {
                 auto way = comes(node);
-                return way ? over_it(std::move(way), node) : std::unexpected(std::string{no::away});
+                return way ? won(over_it(std::move(way), node)) : std::unexpected(std::string{no::away});
             });
         }
         add_direct(tries, node, false);
+        if (const auto on = datagrams_of(node))
+            tries.push_back([this, node, on = *on]() -> std::expected<Won, std::string> {
+                auto way = quic->open(on, bounds.opens, ends.get_token());
+                if (!way) return std::unexpected(std::move(way.error()));
+                return won(over_it(seen(std::move(*way)), node), {By::datagrams, {}, on});
+            });
         std::vector<std::string> by;
         if (const auto known = contacts.find(node))
             if (const auto reach = read_reach(known->card().statement.body, system.now())) by = reach->inbox;
@@ -488,12 +587,12 @@ struct Ferry::Impl {
         // What one that both reach says of it tells more than that an address did not answer.
         const auto said = std::make_shared<std::pair<std::mutex, std::string>>();
         for (auto& relay : way(self, {}, by, {}))
-            if (relay != node && !places(relay).empty()) tries.push_back([this, relay = std::move(relay), node, said]() -> std::expected<std::unique_ptr<Path>, std::string> {
-                auto to = opened(direct(relay), openferry::For::relay, {{"to", node}});
-                if (to) return over_it(std::move(*to), node);
+            if (relay != node && !places(relay).empty()) tries.push_back([this, relay = std::move(relay), node, said]() -> std::expected<Won, std::string> {
+                auto path = through(relay, node);
+                if (path) return won(std::move(path), {By::relayed, relay});
                 const std::scoped_lock held{said->first};
-                said->second = to.error();
-                return std::unexpected(std::move(to.error()));
+                said->second = path.error();
+                return std::unexpected(std::move(path.error()));
             });
         if (std::ranges::contains(own, node)) tries.push_back([this, node] { return sought(node); });
         tries.push_back([this, node] { return asked(node); });
@@ -504,15 +603,15 @@ struct Ferry::Impl {
         if (!path && !said->second.empty()) return std::unexpected(said->second);
         return path;
     }
-    std::expected<std::unique_ptr<Path>, std::string> asked(const std::string& node) {
+    std::expected<Won, std::string> asked(const std::string& node) {
         const auto was = places(node);
         if (!ask(node, openferry::turns)) return std::unexpected(std::string{no::away});
         Paths tries;
         for (auto& to : places(node))
-            if (std::ranges::none_of(was, [&](const At& one) { return one.by == to.by && one.to == to.to; })) tries.push_back([this, to = std::move(to), node] { return at(to, node); });
+            if (std::ranges::none_of(was, [&](const At& one) { return one.by == to.by && one.to == to.to; })) tries.push_back([this, to = std::move(to), node] { return won(at(to, node)); });
         return tries.empty() ? std::unexpected(std::string{no::away}) : first_of(std::move(tries), {});
     }
-    std::expected<std::unique_ptr<Path>, std::string> sought(const std::string& node) {
+    std::expected<Won, std::string> sought(const std::string& node) {
         const auto where = [&] { const auto it = near.find(node); return it == near.end() ? std::string{} : it->second; };
         std::unique_lock held{lock};
         const auto was = where();
@@ -523,7 +622,184 @@ struct Ferry::Impl {
         if (over || where() == was) return std::unexpected(std::string{no::away});
         const At now{"tcp", where()};
         held.unlock();
-        return at(now, node);
+        return won(at(now, node));
+    }
+    // The path that was opened for whoever asked for one: it is held, and where it goes through another a direct way is sought.
+    std::expected<std::unique_ptr<Path>, std::string> used(std::expected<Won, std::string> is) {
+        if (!is) return std::unexpected(std::move(is.error()));
+        enters(*is->path, is->how, true);
+        if (is->how.by == By::relayed) wants_direct(is->path->name(), is->how.relay);
+        return std::move(is->path);
+    }
+
+    // ── direct ways, and paths that go on over them (openferry 5.8 to 5.11) ──
+
+    void datagrams(std::unique_ptr<Udp> at, bool answers) {
+        auto punching = std::make_unique<Punch>(*at, answers);
+        const std::scoped_lock held{lock};
+        if (quic || over) return;
+        punch = std::move(punching);
+        quic  = std::make_unique<Quic>(std::move(at), Quic::Events{
+            .comes  = [this](Way way, Quic::Conn on) { comes_in(std::move(way), {By::datagrams, {}, on}); },
+            .other  = [this](std::string_view datagram, const Endpoint& from) { punch->heard(datagram, from); },
+            .silent = [this](Quic::Conn on) { silent(on); }});
+    }
+    bool has_datagrams() const {
+        const std::scoped_lock held{lock};
+        return quic != nullptr;
+    }
+    // The connection to a node by datagrams, where there is one now.
+    std::optional<Quic::Conn> datagrams_of(const std::string& node) {
+        Quic::Conn on = 0;
+        {
+            const std::scoped_lock held{lock};
+            const auto             it = datagrams_to.find(node);
+            if (it == datagrams_to.end()) return std::nullopt;
+            on = it->second;
+        }
+        if (quic->quality(on)) return on;
+        const std::scoped_lock held{lock};
+        if (const auto it = datagrams_to.find(node); it != datagrams_to.end() && it->second == on) datagrams_to.erase(it);
+        return std::nullopt;
+    }
+    void enters(const Path& path, const Came& how, bool opened_here) {
+        const std::scoped_lock held{lock};
+        std::erase_if(standing, [](const Held& one) { return one.course.expired(); });
+        standing.push_back({.course = path.course(), .node = path.name(), .how = how, .opened = opened_here, .moving = false, .round = path.round()});
+    }
+    // By datagrams this node reaches that one now, directly: what it opened through another goes on over that.
+    void reached(const std::string& node, Quic::Conn on) {
+        std::vector<std::shared_ptr<Course>> goes;
+        {
+            const std::scoped_lock held{lock};
+            if (over) return;
+            datagrams_to.insert_or_assign(node, on);
+            for (auto& one : standing)
+                if (one.opened && !one.moving && one.node == node && one.how.by == By::relayed)
+                    if (auto course = one.course.lock()) one.moving = true, goes.push_back(std::move(course));
+        }
+        for (auto& course : goes) crew.start([this, course = std::move(course), on] { goes_over(course, on); });
+    }
+    // The stream begins with the token, which only the two can compute; what either says of it then lets the other know that it is taken up.
+    void goes_over(const std::shared_ptr<Course>& course, Quic::Conn on) {
+        const auto token = std::string{reinterpret_cast<const char*>(course->token().data()), course->token().size()};
+        if (auto way = quic->open(on, bounds.opens, ends.get_token())) {
+            Lines lines{seen(std::move(*way))};
+            if (lines.write(kOn + token) && lines.bytes(kOn.size(), bounds.answers) == kOn && lines.write(kOn) && course->moves(lines.rest())) return moved(course, {By::datagrams, {}, on});
+        }
+        stays_put(course);
+    }
+    void goes_on(Lines& lines, const Came& how) {
+        const auto token = lines.bytes(sizeof(Bytes32), bounds.answers);
+        if (!token) return;
+        std::shared_ptr<Course> course;
+        std::string             node;
+        {
+            const std::scoped_lock held{lock};
+            for (auto& one : standing)
+                if (const auto is = one.course.lock(); is && !one.opened && !one.moving && sodium_memcmp(token->data(), is->token().data(), token->size()) == 0)
+                    one.moving = true, course = is, node = one.node;
+        }
+        if (!course) return;
+        if (!lines.write(kOn) || lines.bytes(kOn.size(), bounds.answers) != kOn || !course->moves(lines.rest())) return stays_put(course);
+        moved(course, how);
+        if (how.by == By::datagrams) reached(node, how.on);
+    }
+    // Over what it goes now; or it stayed where it was, and may be tried again.
+    void moved(const std::shared_ptr<Course>& course, const Came& how) {
+        const std::scoped_lock held{lock};
+        for (auto& one : standing)
+            if (one.course.lock() == course) one.how = {how.by, one.how.relay, how.on};
+    }
+    void stays_put(const std::shared_ptr<Course>& course) {
+        const std::scoped_lock held{lock};
+        for (auto& one : standing)
+            if (one.course.lock() == course) one.moving = false;
+    }
+    // A path to it was opened through `relay`: over a direct connection it goes on where there is one, and else one is sought.
+    void wants_direct(const std::string& node, const std::string& relay) {
+        if (!has_datagrams() || !system.shows(node)) return;
+        if (const auto on = datagrams_of(node)) return reached(node, *on);
+        {
+            const std::scoped_lock held{lock};
+            const auto             now = Clock::now();
+            through_which.insert_or_assign(node, relay);
+            const auto [it, first] = sought_direct.try_emplace(node, now);
+            if (!first && now - it->second < bounds.direct_again) return;
+            it->second = now;
+        }
+        crew.start([this, node, relay] { seeks_direct(node, relay); });
+    }
+    // Nothing came over a connection that carries something: the network may have given one of the two another address. It is sought again.
+    void silent(Quic::Conn on) {
+        std::string node, relay;
+        {
+            const std::scoped_lock held{lock};
+            const auto             it = std::ranges::find_if(datagrams_to, [&](const auto& one) { return one.second == on; });
+            if (over || it == datagrams_to.end() || !through_which.contains(it->first)) return;
+            node = it->first, relay = through_which.find(node)->second;
+        }
+        crew.start([this, node, relay] { seeks_direct(node, relay); });
+    }
+    // Where this node may be reached by datagrams: where those that relay for it see it, and the addresses it has.
+    std::vector<std::string> addresses_here(const std::string& relay) {
+        std::vector<std::string> ask = system.inbox();
+        if (!relay.empty()) ask.insert(ask.begin(), relay);
+        std::vector<Endpoint> by;
+        for (const auto& node : ask)
+            if (node != self)
+                for (const auto& to : places(node)) {
+                    const auto maker = std::ranges::find(makers, to.by, [](const auto& m) { return m->by(); });
+                    for (const auto& one : (*maker)->datagrams(to.to))
+                        if (by.size() < kServers && !std::ranges::contains(by, one)) by.push_back(one);
+                }
+        auto       all  = punch->seen_at(by, kSeen, ends.get_token());
+        const auto mine = quic->over().here();
+        all.push_back(mine);
+        {
+            const std::scoped_lock held{lock};
+            for (const auto& address : ours_lately) all.push_back({address, mine.port});
+        }
+        std::vector<std::string> out;
+        for (const auto& one : all)
+            if (out.size() < openferry::addresses && can_be_sent_to(one) && !std::ranges::contains(out, one.to_string())) out.push_back(one.to_string());
+        return out;
+    }
+    // Over a path through the relay, which proves both names: each says where it may be reached, and a secret; each then checks the other's
+    // addresses, and whoever began connects to the one that answered (openferry 5.10).
+    void seeks_direct(const std::string& node, const std::string& relay) {
+        const auto ours = addresses_here(relay);
+        auto       path = through(relay, node);
+        if (!path || ours.empty()) return;
+        std::array<unsigned char, 32> bytes {};
+        oself::ready();
+        randombytes_buf(bytes.data(), bytes.size());
+        const auto secret = oself::hex(bytes);
+        Lines      lines{std::move(*path)};
+        const auto answer = lines.say({{"for", openferry::name_of(openferry::For::direct)}, {"at", ours}, {"secret", secret}}) ? lines.object(bounds.answers) : std::nullopt;
+        if (!is_yes(answer)) return;
+        const auto go    = punch->go(secret, addresses_in(*answer, ours));
+        const auto found = punch->check(*go, openferry::checking, ends.get_token());
+        if (!found) return;
+        if (const auto on = datagrams_of(node)) return quic->is_at(*on, *found);    // what is under way goes there from now on
+        if (const auto on = quic->connect(*found, bounds.opens, ends.get_token())) reached(node, *on);
+    }
+    void directs(Lines& lines, const std::string& peer, const Json& first, const std::string& relay) {
+        const auto secret = oself::text_in(first, "secret");
+        if (!has_datagrams() || !system.shows(peer) || !secret || !openself::is_digest(*secret)) return static_cast<void>(lines.say(refuses(no::unknown)));
+        // One at a time for each: what one asks for is sent to addresses of its choosing.
+        if (const std::scoped_lock held{lock}; !answers_direct.insert(peer).second) return static_cast<void>(lines.say(refuses(no::full)));
+        answers(lines, peer, *secret, first, relay);
+        const std::scoped_lock held{lock};
+        answers_direct.erase(peer);
+    }
+    void answers(Lines& lines, const std::string& peer, const std::string& secret, const Json& first, const std::string& relay) {
+        const auto ours = addresses_here(relay);
+        const auto go   = punch->go(secret, addresses_in(first, ours));    // what it asks from now on is answered
+        if (!lines.say({{"ok", true}, {"at", ours}})) return;
+        if (const auto found = punch->check(*go, openferry::checking, ends.get_token()))
+            if (const auto on = datagrams_of(peer)) quic->is_at(*on, *found);
+        static_cast<void>(lines.line(openferry::checking));    // the other ends the path when it has what it needs
     }
 
     std::expected<Way, std::string> opened(std::expected<std::unique_ptr<Path>, std::string> path, openferry::For what, Json more) {
@@ -839,7 +1115,7 @@ struct Ferry::Impl {
                     const std::scoped_lock held{lock};
                     holds.insert_or_assign(node, path);
                 }
-                Lines lines{std::make_unique<Shared>(path)};
+                Lines lines{shared(path)};
                 fetch_from(node);
                 hears_of(lines, node);
                 const std::scoped_lock held{lock};
@@ -874,7 +1150,8 @@ struct Ferry::Impl {
     void is_reached_by(const std::string& relay, const std::string& id) {
         auto way = opened(direct(relay), openferry::For::relayed, {{"id", id}});
         if (!way) return;
-        if (auto path = answered(std::move(*way))) serve(std::move(path));
+        const Came how{By::relayed, relay};
+        if (auto path = answered(std::move(*way), how, bounds.opens)) serve(std::move(path), how);
     }
 
     // Paths that were open lead nowhere, and nobody of one's own is known to be where they were.
@@ -885,6 +1162,7 @@ struct Ferry::Impl {
             for (auto& one : holds | std::views::values) all.push_back(one.lock());
             asks.clear();
             near.clear();
+            sought_direct.clear();
             for (auto& one : due | std::views::values) one = {};
             ++changes;
         }
@@ -932,17 +1210,41 @@ struct Ferry::Impl {
     // ── what others ask this node ───────────────────────────────────
 
     void came(Way raw) {
+        was_at(*raw);
+        comes_in(std::move(raw), {});
+    }
+    // A stream another opened: a path begins on it, or one there is goes on over it.
+    void comes_in(Way raw, Came how) {
+        const auto there = how.by == By::datagrams ? quic->quality(how.on) : std::nullopt;
+        const auto from  = there ? there->there.address.to_string() : std::string{};
         {
             const std::scoped_lock held{lock};
             std::size_t all = 0;
             for (const auto n : paths | std::views::values) all += n;
             if (over || all >= bounds.paths) return;
+            // Somebody who opens streams without end, and proves nothing on them, leaves room for others.
+            if (!from.empty()) {
+                auto& n = nobody_yet[from];
+                if (n >= std::max<std::size_t>(1, bounds.paths / 16)) return;
+                ++n;
+            }
             ++paths[""];    // nobody yet
         }
-        crew.start([this, raw = std::make_shared<Way>(seen(std::move(raw)))] {
-            if (auto path = answered(std::move(*raw))) serve(std::move(path));
+        crew.start([this, raw = std::make_shared<Way>(seen(std::move(raw))), how = std::move(how), from] {
+            Lines      lines{std::move(*raw)};
+            const auto until = Clock::now() + bounds.opens;
+            const bool goes  = lines.begins(kOn, bounds.opens);
+            auto       path  = goes ? nullptr : answered(lines.rest(), how, std::max(milliseconds{0}, std::chrono::ceil<milliseconds>(until - Clock::now())));
+            if (!goes) proved_or_gone(from);
+            if (goes) goes_on(lines, how), proved_or_gone(from);
+            else if (path) serve(std::move(path), how);
             leaves("");
         });
+    }
+    void proved_or_gone(const std::string& from) {
+        if (from.empty()) return;
+        const std::scoped_lock held{lock};
+        if (const auto it = nobody_yet.find(from); it != nobody_yet.end() && --it->second == 0) nobody_yet.erase(it);
     }
     void leaves(std::string_view peer) {
         const std::scoped_lock held{lock};
@@ -950,7 +1252,7 @@ struct Ferry::Impl {
         if (it != paths.end() && --it->second == 0) paths.erase(it);
     }
 
-    void serve(std::unique_ptr<Path> path) {
+    void serve(std::unique_ptr<Path> path, const Came& how) {
         const auto peer = path->name();
         met(path->peer());
         Lines lines{std::move(path)};
@@ -963,11 +1265,11 @@ struct Ferry::Impl {
                 return;
             }
         }
-        if (const auto first = lines.object(bounds.answers)) serves(lines, peer, *first);
+        if (const auto first = lines.object(bounds.answers)) serves(lines, peer, *first, how);
         leaves(peer);
     }
 
-    void serves(Lines& lines, const std::string& peer, const Json& first) {
+    void serves(Lines& lines, const std::string& peer, const Json& first, const Came& how) {
         const auto what = openferry::path_for(oself::text_in(first, "for").value_or(""));
         if (!what) return static_cast<void>(lines.say(refuses(no::unknown)));
         switch (*what) {
@@ -976,6 +1278,7 @@ struct Ferry::Impl {
             case openferry::For::relay: return relays(lines, peer, oself::text_in(first, "to").value_or(""));
             case openferry::For::relayed: return meets(lines, peer, oself::text_in(first, "id").value_or(""));
             case openferry::For::content: return contents(lines, peer);
+            case openferry::For::direct: return directs(lines, peer, first, how.relay);
             case openferry::For::pair:
                 if (const auto with = pairs_now(); !with) static_cast<void>(lines.say(refuses(no::unknown)));
                 else return with->answers(lines, peer, first);
@@ -1196,6 +1499,7 @@ Ferry::Ferry(std::filesystem::path root, System& system, std::vector<std::unique
 Ferry::~Ferry() = default;
 
 void Ferry::came(Way raw) { impl_->came(std::move(raw)); }
+void Ferry::datagrams(std::unique_ptr<Udp> at, bool answers) { impl_->datagrams(std::move(at), answers); }
 bool Ferry::send(const Letter& letter) { return impl_->put_out(letter, {}); }
 Contacts& Ferry::contacts() { return impl_->contacts; }
 
@@ -1315,7 +1619,7 @@ std::optional<oself::Known> Ferry::ask(std::string_view name) {
 
 std::expected<Way, std::string> Ferry::open(std::string_view node, openferry::For what, Json more) {
     // What it answers where it was reached holds by any other way as well.
-    return impl_->opened(impl_->any_way(std::string{node}), what, std::move(more));
+    return impl_->opened(impl_->used(impl_->any_way(std::string{node})), what, std::move(more));
 }
 
 std::expected<void, std::string> Ferry::fetch(std::string_view node, std::string_view digest, std::uint64_t most, const std::function<bool(std::string_view)>& into) {
@@ -1354,6 +1658,7 @@ void Ferry::changed() {
         const std::scoped_lock held{impl_->lock};
         ++impl_->changes;
         for (auto& one : impl_->due | std::views::values) one = {};
+        impl_->sought_direct.clear();
         waits.assign_range(impl_->waiting);
     }
     impl_->wakes.notify_all();
@@ -1363,6 +1668,23 @@ void Ferry::changed() {
 Ferry::Stands Ferry::stands() const {
     Stands out;
     out.contacts = impl_->contacts.size();
+    const auto best = [&](const std::string& node, Reached is) {
+        const auto [it, first] = out.reaches.try_emplace(node, is);
+        if (!first && is.by < it->second.by) it->second = std::move(is);
+    };
+    std::vector<std::pair<std::string, Quic::Conn>> by_datagrams;
+    {
+        const std::scoped_lock held{impl_->lock};
+        by_datagrams.assign(impl_->datagrams_to.begin(), impl_->datagrams_to.end());
+        for (const auto& one : impl_->standing)
+            if (!one.course.expired()) best(one.node, {one.how.by, one.how.by == By::relayed ? one.how.relay : std::string{}, one.round});
+    }
+    // A connection there is counts also where no path is open; and it knows the round better.
+    for (const auto& [node, on] : by_datagrams)
+        if (const auto is = impl_->quic->quality(on)) {
+            const auto it = out.reaches.find(node);
+            if (it == out.reaches.end() || it->second.by != By::direct) out.reaches.insert_or_assign(node, Reached{By::datagrams, {}, is->round});
+        }
     const std::scoped_lock held{impl_->lock};
     out.waiting = impl_->out.size();
     out.kept    = impl_->kept.size();

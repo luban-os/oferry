@@ -18,8 +18,13 @@ public:
     virtual std::optional<std::size_t> read(std::span<char> into, milliseconds most) = 0;
     virtual bool                       write(std::string_view bytes) = 0;    // all of it; not: it has ended
     virtual void                       end() = 0;                            // both directions, from any thread: whoever reads finds the end
+    // The address this end has on the network it goes by, as text; empty: it has none there, or goes by none.
+    virtual std::string                here() const { return {}; }
 };
 using Way = std::unique_ptr<Stream>;
+
+// One that others hold as well, who may end it while it is read.
+Way shared(std::shared_ptr<Stream> of);
 
 // What a stream brings, taken by lines or by counted bytes; what came and was not taken stays. A thread for each direction.
 class Lines {
@@ -31,6 +36,8 @@ public:
     std::optional<std::string> line(milliseconds most, std::size_t longest = std::size_t{1} << 20);
     std::optional<std::string> bytes(std::size_t n, milliseconds most);
     std::optional<Json>        object(milliseconds most);    // a line that is one
+    // Whether what comes next is this, which is taken then; else nothing is.
+    bool                       begins(std::string_view with, milliseconds most);
     Why                        why() const { return why_; }
 
     bool say(const Json& line);
@@ -85,6 +92,18 @@ public:
 private:
     std::string first_;
     Way         of_;
+};
+
+class Shared final : public Stream {
+public:
+    explicit Shared(std::shared_ptr<Stream> of) : of_(std::move(of)) {}
+    std::optional<std::size_t> read(std::span<char> into, milliseconds most) override { return of_->read(into, most); }
+    bool write(std::string_view bytes) override { return of_->write(bytes); }
+    void end() override { of_->end(); }
+    std::string here() const override { return of_->here(); }
+
+private:
+    std::shared_ptr<Stream> of_;
 };
 
 // One direction: whoever writes waits where nobody reads, as it does with a connection.
@@ -175,6 +194,14 @@ std::optional<std::string> Lines::bytes(std::size_t n, milliseconds most) {
     return out;
 }
 
+bool Lines::begins(std::string_view with, milliseconds most) {
+    for (const auto until = Clock::now() + most; came_.size() < with.size() && with.starts_with(came_);)
+        if (!more(until)) return false;
+    if (!came_.starts_with(with)) return false;
+    came_.erase(0, with.size());
+    return true;
+}
+
 std::optional<Json> Lines::object(milliseconds most) {
     const auto text = line(most);
     if (!text) return std::nullopt;
@@ -193,6 +220,8 @@ std::string word_in(const Json& said, const char* name) { return said.is_object(
 bool Lines::say(const Json& line) { return of_->write(line.dump(-1, ' ', false, Json::error_handler_t::replace) + "\n"); }
 
 Way Lines::rest() { return came_.empty() ? std::move(of_) : std::make_unique<Rest>(std::exchange(came_, {}), std::move(of_)); }
+
+Way shared(std::shared_ptr<Stream> of) { return std::make_unique<Shared>(std::move(of)); }
 
 std::pair<Way, Way> two_ends() {
     auto there = std::make_shared<Pipe>(), back = std::make_shared<Pipe>();

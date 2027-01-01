@@ -1,0 +1,16 @@
+# What the tests of oferry share: a network of their own, which loses, delays and translates as those between two homes do.
+[package]
+namespace   = "luban"
+name        = "oferry-test-net"
+version     = "0.1.0"
+description = "A network for the tests of luban.oferry"
+license     = "Apache-2.0"
+
+[targets.oferry-test-net]
+kind = "lib"
+
+[build]
+sources = ["net.cppm"]
+
+[dependencies]
+mcpplibs.os   = "0.4.27"

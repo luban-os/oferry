@@ -5,10 +5,10 @@
 - **It holds no key.** Who signs, who opens a letter and what is let is behind `System`; whoever takes over this program
   has the cards it knows and letters it cannot read.
 - **What strangers bring has a bound that is theirs** (`Shares` of oself): paths, letters, cards, questions passed on.
-- **Another way of reaching somebody is another `Maker`.** No other module knows what a stream is made of.
+- **Another way of reaching somebody by a card is another `Maker`.** Datagrams are the ferry's own: no other module knows what a stream is made of.
 - **Nothing is sent before one knows to whom**: who opens a path checks the other before it says who it is.
 - A rule of the format is changed in openferry first, with its vectors, and then here.
-- One way only: `stream` < `path`, `tcp`, `link`; `path` < `contacts`, `letters` < `ferry`.
+- One way only: `stream` < `path`, `tcp`, `link`; `udp` < `tcp`, `quic`, `stun` < `punch`; `path` < `contacts`, `letters` < `ferry`.
 
 ## Code
 

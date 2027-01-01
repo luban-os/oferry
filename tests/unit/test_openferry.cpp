@@ -1,6 +1,9 @@
 // oferry against openferry: its vectors, and what is said on a path, in a letter and on a link.
 import std;
 import luban.oferry;
+import luban.oferry.path;
+import luban.oferry.quic;
+import luban.oferry.stun;
 import openferry.conformance;
 import mcpplibs.mtest;
 
@@ -50,6 +53,29 @@ public:
         return oferry::read_line(text, now).transform([](const auto& is) { return openferry::conformance::Carried{is.node, is.at, is.secret, is.until}; });
     }
     openferry::Stays stays(const openferry::Pairs& one, const openferry::Pairs& other) override { return openferry::stays(one, other); }
+    openferry::Seat seat(const openferry::Host& at, std::string_view node, std::string_view as) override { return openferry::seat(at, node, as); }
+    std::string keys(int which, std::string_view said, std::string_view made) override {
+        namespace keys = oferry::datagram_keys;
+        keys::Secret shared {};
+        std::ranges::copy(made.substr(0, shared.size()), shared.begin());
+        if (which == 7) {
+            const auto asks = keys::asks(keys::shared(shared, said));
+            return {asks.begin(), asks.end()};
+        }
+        auto secret = which < 2 ? keys::first({reinterpret_cast<const std::uint8_t*>(said.data()), said.size()}, which == 0)
+                                : keys::secret(keys::shared(shared, said), which % 2 == 0, which < 4);
+        if (which == 6) secret = keys::next(secret);
+        const auto out = keys::of(secret);
+        return {out.begin(), out.end()};
+    }
+    std::string token(std::span<const unsigned char, 32> shared, std::span<const unsigned char, 32> hash) override {
+        const auto out = oferry::move_token(shared, hash);
+        return {out.begin(), out.end()};
+    }
+    std::string stun(std::string_view datagram, std::string_view from, std::string_view secret) override {
+        const auto at = oferry::Endpoint::parse(from);
+        return at ? oferry::stun::answer(datagram, *at, secret).value_or("") : std::string{};
+    }
 
 private:
     static oself::Bytes32 bytes(std::span<const unsigned char, 32> of) {
@@ -69,10 +95,10 @@ struct Node {
     std::string    card;
     oferry::Proof  proof;
 
-    explicit Node(std::string_view name, openself::Subject subject = openself::Subject::node, std::string what = {})
+    explicit Node(std::string_view name, openself::Subject subject = openself::Subject::node, std::string what = {}, std::string as = {})
         : key(oself::signer(seed(name))), line(*oself::begin(subject, key, oself::hex(seed("next")), kNow)),
           card(oself::write_card(line, {.n = 1, .called = std::string{name}, .answers = {}, .introduce = false, .more = oself::Json::object()}, kNow, std::chrono::days{30}, key)->text()),
-          proof(line.name(), [this] { return card; }, [this](oself::Statement s) { return oself::signed_by(std::move(s), key); }, std::move(what)) {}
+          proof(line.name(), [this] { return card; }, [this](oself::Statement s) { return oself::signed_by(std::move(s), key); }, std::move(what), std::move(as)) {}
     const std::string& name() const { return line.name(); }
 };
 
@@ -121,6 +147,34 @@ UTest Oferry__HoldsTheVectors{"Oferry.HoldsTheVectors", clause{"OFERRY-CONFORMAN
     const auto report = openferry::conformance::check(it);
     expect(report.ok()) << (report.failed | std::views::join_with('\n') | std::ranges::to<std::string>());
     expect(report.held > 100);
+}};
+
+// Whoever came says so beneath what its node signed; the one that is come to says nothing of the kind.
+UTest Path__SaysForWhomItCame{"Path.SaysForWhomItCame", clause{"OFERRY-PATH"}, [] {
+    Node b{"b"};
+    for (const auto* as : {"", "admin", "agent:dev"}) {
+        Node a{"a", openself::Subject::node, {}, as};
+        auto [x, y] = oferry::two_ends();
+        auto [one, other] = between(a, b, b.name(), std::move(x), std::move(y));
+        expect(fatal(one.has_value() && other.has_value()));
+        expect(eq((*other)->as(), std::string{as}) && (*one)->as().empty());
+    }
+}};
+
+// One says that it goes on over another stream, and the other never gets that: whoever reads finds the end, and does not wait for ever.
+UTest Path__AMoveThatNeverComesIsItsEnd{"Path.AMoveThatNeverComesIsItsEnd", clause{"OFERRY-DIRECT"}, [] {
+    Node a{"a"}, b{"b"};
+    auto [x, y] = oferry::two_ends();
+    auto [one, other] = between(a, b, b.name(), std::move(x), std::move(y));
+    expect(fatal(one.has_value() && other.has_value()));
+    expect((*one)->write("before") && eq(all_of(**other, 6), std::string{"before"}));
+    auto [there, nobody] = oferry::two_ends();
+    expect((*one)->course()->moves(std::move(there)));
+    std::vector<char>          piece(100);
+    std::optional<std::size_t> got;
+    const auto                 from = std::chrono::steady_clock::now();
+    while (!got && std::chrono::steady_clock::now() - from < 20s) got = (*other)->read(piece, 1s);
+    expect(got && eq(*got, 0uz)) << "it is late, and will always be";
 }};
 
 UTest Path__IsBetweenTwoThatProvedTheirNames{"Path.IsBetweenTwoThatProvedTheirNames", clause{"OFERRY-PATH"}, [] {

@@ -3,7 +3,7 @@
 namespace   = "luban"
 name        = "oferry"
 version     = "0.1.0"
-description = "Letters, paths, relays and contacts between nodes: openferry 0.1 implemented"
+description = "Letters, paths, relays and contacts between nodes: openferry 0.2 implemented"
 license     = "Apache-2.0"
 repo        = "https://github.com/luban-os/oferry"
 
@@ -22,15 +22,15 @@ sources = ["src/*.cppm"]
 
 [test]
 programs = "directory"
-discover = ["tests/**/*.cpp"]
+discover = ["tests/**/*.cpp", "!tests/support/**"]
 
 [dependencies]
 nlohmann.json      = "3.12.0"
 mcpplibs.os        = "0.4.27"
 # The primitives: sealed boxes and HMAC of libsodium, the handshake of Noise.
-mcpplibs.mwrap     = { version = "2026.12.23.1", features = ["libsodium", "noise_c"] }
+mcpplibs.mwrap     = { version = "2026.12.28.1", features = ["libsodium", "noise_c", "ngtcp2"], override = true }
 # By commit until they are in the index.
-openlifa.openferry = "0.1.1"
+openlifa.openferry = "0.2.0"
 luban.oself        = { git = "https://github.com/luban-os/oself.git", rev = "506dbcb5434fcbd8618b889f929b7f6ae056f7d0" }
 
 # openkal is the only system interface; the implementation is chosen by the target, and an ok image
@@ -52,3 +52,5 @@ mcpplibs.openkal = ">=0.27.4, <0.28.0"
 
 [dev-dependencies]
 mcpplibs.mtest = "0.11.6"
+# What the test programs share (tests/support).
+luban.oferry-test-net = { path = "tests/support" }
