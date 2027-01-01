@@ -313,14 +313,15 @@ Made made_with(Way over_, Proof& self, const Wanted* wanted, std::int64_t now, m
     }
     NoiseCipherState *sends = nullptr, *reads = nullptr;
     if (!well(noise_handshakestate_split(raw, &sends, &reads))) return fails("the handshake did not end");
+    const auto token = token_of(raw, self);
     const auto path_of = [&](Peer is) {
         auto impl = std::make_shared<Path::Impl>(Going{stream, std::move(over)}, std::move(is), Cipher{sends}, Cipher{reads});
-        const auto token = token_of(raw, self);
         impl->moved_by = token.value_or(Bytes32{});
         impl->round = round;
         return std::make_unique<Path>(std::move(impl));
     };
-    if (peer) return path_of(std::move(*peer));
+    // One without a token is none: a stream could be taken for its continuation by a token that anybody knows.
+    if (peer) return token ? Made{path_of(std::move(*peer))} : fails("the handshake did not end");
     // It hears why, and nothing else is done for it (openferry 5.3).
     Lines tells{path_of(Peer{})};
     if (tells.object(std::max(milliseconds{0}, std::chrono::ceil<milliseconds>(until - std::chrono::steady_clock::now()))))

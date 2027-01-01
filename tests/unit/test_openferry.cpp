@@ -1,6 +1,9 @@
 // oferry against openferry: its vectors, and what is said on a path, in a letter and on a link.
 import std;
 import luban.oferry;
+import luban.oferry.path;
+import luban.oferry.quic;
+import luban.oferry.stun;
 import openferry.conformance;
 import mcpplibs.mtest;
 
@@ -51,6 +54,24 @@ public:
     }
     openferry::Stays stays(const openferry::Pairs& one, const openferry::Pairs& other) override { return openferry::stays(one, other); }
     openferry::Seat seat(const openferry::Host& at, std::string_view node, std::string_view as) override { return openferry::seat(at, node, as); }
+    std::string keys(int which, std::string_view said, std::string_view made) override {
+        namespace keys = oferry::datagram_keys;
+        keys::Secret shared {};
+        std::ranges::copy(made.substr(0, shared.size()), shared.begin());
+        auto secret = which < 2 ? keys::first({reinterpret_cast<const std::uint8_t*>(said.data()), said.size()}, which == 0)
+                                : keys::secret(keys::shared(shared, said), which % 2 == 0, which < 4);
+        if (which == 6) secret = keys::next(secret);
+        const auto out = keys::of(secret);
+        return {out.begin(), out.end()};
+    }
+    std::string token(std::span<const unsigned char, 32> shared, std::span<const unsigned char, 32> hash) override {
+        const auto out = oferry::move_token(shared, hash);
+        return {out.begin(), out.end()};
+    }
+    std::string stun(std::string_view datagram, std::string_view from, std::string_view secret) override {
+        const auto at = oferry::Endpoint::parse(from);
+        return at ? oferry::stun::answer(datagram, *at, secret).value_or("") : std::string{};
+    }
 
 private:
     static oself::Bytes32 bytes(std::span<const unsigned char, 32> of) {

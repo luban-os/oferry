@@ -30,11 +30,10 @@ public:
     void                             is_at(Conn on, const Endpoint& there);
     Udp&                             over();
 
-    // How it is there: where the other is, a round, of all that was sent how much was sent again, and what the network takes at once.
+    // How it is there: where the other is, and how long a word to it and one back take.
     struct Quality {
         Endpoint                  there;
         std::chrono::microseconds round {};
-        std::uint64_t             sent { 0 }, lost { 0 }, window { 0 };    // packets; bytes
     };
     std::optional<Quality>           quality(Conn on) const;    // nothing: it is no more
 
@@ -53,6 +52,7 @@ using Secret = std::array<std::uint8_t, 32>;
 Secret first(std::span<const std::uint8_t> name, bool opens);
 Secret shared(const Secret& made, std::string_view said);
 Secret secret(const Secret& shared, bool opens, bool meeting);
+Secret next(const Secret& secret);
 std::array<std::uint8_t, 76> of(const Secret& secret);
 
 }  // namespace datagram_keys
@@ -209,6 +209,7 @@ struct Quic::Impl : std::enable_shared_from_this<Quic::Impl> {
     std::atomic<bool>                           over { false };
     Conn                                        numbers { 0 };
     std::uint64_t                               waits { 0 };    // until when whoever receives waits
+    std::thread::id                             receives;       // the thread that does
     std::jthread                                runs;
 
     // ── what the transport asks of this ─────────────────────────────
@@ -337,7 +338,7 @@ struct Quic::Impl : std::enable_shared_from_this<Quic::Impl> {
         for (const auto& [was, next, body, iv] : {std::tuple{was_rx, rx_secret, rx, rx_iv}, {was_tx, tx_secret, tx, tx_iv}}) {
             Key secret {};
             std::ranges::copy_n(was, static_cast<std::ptrdiff_t>(std::min(size, secret.size())), secret.begin());
-            secret = derived(secret, openferry::key_next);
+            secret = datagram_keys::next(secret);
             std::ranges::copy(secret, next);
             const auto keys = keys_of(secret);
             body->native_handle = &c.keys.emplace_back(keys.key);
@@ -576,7 +577,7 @@ struct Quic::Impl : std::enable_shared_from_this<Quic::Impl> {
         }
         ngtcp2_conn_update_pkt_tx_time(c.quic, at);
         // Whoever receives looks at the times itself; another thread tells it that one came closer.
-        if (std::this_thread::get_id() != runs.get_id() && ngtcp2_conn_get_expiry2(c.quic) < waits) udp->wake();
+        if (std::this_thread::get_id() != receives && ngtcp2_conn_get_expiry2(c.quic) < waits) udp->wake();
     }
 
     void hears(std::span<std::byte> datagram, const Endpoint& from) {
@@ -632,6 +633,10 @@ struct Quic::Impl : std::enable_shared_from_this<Quic::Impl> {
 
     void run() {
         std::vector<std::byte> into(65536);
+        {
+            const std::scoped_lock held{lock};
+            receives = std::this_thread::get_id();
+        }
         while (!over) {
             std::uint64_t     until = now() + ns(std::chrono::seconds{1});
             std::vector<Conn> silent;
@@ -809,7 +814,7 @@ std::optional<Quic::Quality> Quic::quality(Conn on) const {
     if (!c || !c->ready) return std::nullopt;
     ngtcp2_conn_info is {};
     q::ngtcp2_conn_get_conn_info2(c->quic, &is);
-    return Quality{c->at, std::chrono::microseconds{is.smoothed_rtt / 1000}, is.pkt_sent, is.pkt_lost, is.cwnd};
+    return Quality{c->at, std::chrono::microseconds{is.smoothed_rtt / 1000}};
 }
 
 namespace datagram_keys {
@@ -817,6 +822,7 @@ namespace datagram_keys {
 Secret first(std::span<const std::uint8_t> name, bool opens) { return derived(extracted(openferry::prologue, name), opens ? openferry::secrets[0] : openferry::secrets[1]); }
 Secret shared(const Secret& made, std::string_view said) { return extracted(said, made); }
 Secret secret(const Secret& shared, bool opens, bool meeting) { return derived(shared, openferry::secrets[(meeting ? 2 : 4) + (opens ? 0 : 1)]); }
+Secret next(const Secret& secret) { return derived(secret, openferry::key_next); }
 std::array<std::uint8_t, 76> of(const Secret& secret) {
     const auto keys = keys_of(secret);
     std::array<std::uint8_t, 76> out {};
